@@ -32,13 +32,13 @@ namespace V380Decoder.src
       else if (Contains(action, body, "GetHostname")) return RespGetHostname();
       else if (Contains(action, body, "GetCapabilities")) return RespGetCapabilities(ctx);
       else if (Contains(action, body, "GetProfiles")) return RespGetProfiles();
-      else if (Contains(action, body, "GetProfile")) return RespGetProfile();
+      else if (Contains(action, body, "GetProfile")) return RespGetProfile(body);
       else if (Contains(action, body, "GetVideoSources")) return RespGetVideoSources();
       else if (Contains(action, body, "GetVideoSourceConfigurations")) return RespGetVideoSourceConfigurations();
       else if (Contains(action, body, "GetVideoSourceConfiguration")) return RespGetVideoSourceConfig();
       else if (Contains(action, body, "GetVideoEncoderConfigurationOptions")) return RespGetVideoEncoderConfigOptions();
       else if (Contains(action, body, "GetVideoEncoderConfigurations")) return RespGetVideoEncoderConfigurations();
-      else if (Contains(action, body, "GetVideoEncoderConfiguration")) return RespGetVideoEncoderConfig();
+      else if (Contains(action, body, "GetVideoEncoderConfiguration")) return RespGetVideoEncoderConfig(body);
       else if (Contains(action, body, "GetAudioSources")) return RespGetAudioSources();
       else if (Contains(action, body, "GetAudioSourceConfigurations")) return RespGetAudioSourceConfigurations();
       else if (Contains(action, body, "GetAudioSourceConfiguration")) return RespGetAudioSourceConfig();
@@ -63,7 +63,7 @@ namespace V380Decoder.src
       else if (Contains(action, body, "GetImagingSettings")) return RespGetImagingSettings();
       else if (Contains(action, body, "GetMoveOptions")) return RespGetMoveOptions();
       else if (Contains(action, body, "GetOptions")) return RespGetImagingOptions();
-      else if (Contains(action, body, "GetStreamUri")) return RespGetStreamUri(ctx, rtspPort);
+      else if (Contains(action, body, "GetStreamUri")) return RespGetStreamUri(ctx, rtspPort, body);
       else if (Contains(action, body, "GetSnapshotUri")) return RespGetSnapshotUri(ctx, httpPort);
       else if (Contains(action, body, "GetNetworkProtocols")) return RespGetGetNetworkProtocols(httpPort, rtspPort);
       else if (Contains(action, body, "GetNetworkDefaultGateway")) return RespGetNetworkDefaultGateway(camera);
@@ -342,6 +342,21 @@ namespace V380Decoder.src
               </tds:GetCapabilitiesResponse>");
     }
 
+    // Two profiles: Profile_1 = main stream, Profile_2 = sub stream. The camera only has one
+    // stream, so both serve the same video (RTSP /live and /sub). NVRs such as Dahua fill their
+    // "sub stream" slot from the second profile; without it, apps that default to the sub
+    // stream (DMSS, NVR web view) wait forever.
+    const string SubProfileToken = "Profile_2";
+    const string SubEncoderToken = "VideoEnc_2";
+
+    static bool IsSubStream(string body) =>
+      Regex.IsMatch(body ?? "", @"<(?:[\w.-]+:)?(?:ProfileToken|ConfigurationToken)>\s*(?:Profile_2|VideoEnc_2)\s*<");
+
+    static string SubIf(string body, string xml) => IsSubStream(body) ? AsSubStream(xml) : xml;
+
+    static string AsSubStream(string xml) =>
+      xml.Replace("Profile_1", SubProfileToken).Replace("VideoEnc_1", SubEncoderToken).Replace(">V380 Live<", ">V380 Sub<");
+
     private static string RespGetProfiles() => Envelope($@"
               <trt:GetProfilesResponse>
                 <trt:Profiles token=""Profile_1"" fixed=""true"">
@@ -370,10 +385,36 @@ namespace V380Decoder.src
                     <tt:DefaultAbsolutePantTiltPositionSpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:DefaultAbsolutePantTiltPositionSpace>
                   </tt:PTZConfiguration>
                 </trt:Profiles>
+                <trt:Profiles token=""Profile_2"" fixed=""true"">
+                  <tt:Name>V380 Sub</tt:Name>
+                  <tt:VideoSourceConfiguration token=""VideoSrcCfg_1"">
+                    <tt:Name>VideoSource</tt:Name>
+                    <tt:UseCount>1</tt:UseCount>
+                    <tt:SourceToken>VideoSource_1</tt:SourceToken>
+                    <tt:Bounds x=""0"" y=""0"" width=""1280"" height=""720""/>
+                  </tt:VideoSourceConfiguration>
+                   <tt:VideoEncoderConfiguration token=""VideoEnc_2"">
+                    <tt:Name>Encoder</tt:Name>
+                    <tt:UseCount>1</tt:UseCount>
+                    <tt:Encoding>H264</tt:Encoding>
+                    <tt:Resolution>
+                      <tt:Width>1280</tt:Width>
+                      <tt:Height>720</tt:Height>
+                    </tt:Resolution>
+                  </tt:VideoEncoderConfiguration>
+                  <tt:PTZConfiguration token=""PTZConfig_1"">
+                    <tt:Name>PTZ</tt:Name>
+                    <tt:UseCount>1</tt:UseCount>
+                    <tt:NodeToken>PTZNode_1</tt:NodeToken>
+                    <tt:DefaultContinuousPanTiltVelocitySpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:DefaultContinuousPanTiltVelocitySpace>
+                    <tt:DefaultRelativePanTiltTranslationSpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace</tt:DefaultRelativePanTiltTranslationSpace>
+                    <tt:DefaultAbsolutePantTiltPositionSpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:DefaultAbsolutePantTiltPositionSpace>
+                  </tt:PTZConfiguration>
+                </trt:Profiles>
               </trt:GetProfilesResponse>");
 
     // GetProfile (singular) — ODM calls this with a ProfileToken, expects Profile (not Profiles)
-    private static string RespGetProfile() => Envelope($@"
+    private static string RespGetProfile(string body) => SubIf(body, Envelope($@"
               <trt:GetProfileResponse>
                 <trt:Profile token=""Profile_1"" fixed=""true"">
                   <tt:Name>V380 Live</tt:Name>
@@ -437,7 +478,7 @@ namespace V380Decoder.src
                     </tt:PanTiltLimits>
                   </tt:PTZConfiguration>
                 </trt:Profile>
-              </trt:GetProfileResponse>");
+              </trt:GetProfileResponse>"));
 
     private static string RespServiceCapabilities(HttpContext ctx)
     {
@@ -539,13 +580,14 @@ namespace V380Decoder.src
                 </timg:ImagingSettings>
               </timg:GetImagingSettingsResponse>");
 
-    private static string RespGetStreamUri(HttpContext ctx, int rtspPort)
+    private static string RespGetStreamUri(HttpContext ctx, int rtspPort, string body)
     {
       string host = ctx.Request.Host.Host.ToString();
+      string path = IsSubStream(body) ? "sub" : "live";
       return Envelope($@"
               <trt:GetStreamUriResponse>
                 <trt:MediaUri>
-                  <tt:Uri>rtsp://{host}:{rtspPort}/live</tt:Uri>
+                  <tt:Uri>rtsp://{host}:{rtspPort}/{path}</tt:Uri>
                   <tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>
                   <tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>
                   <tt:Timeout>PT0S</tt:Timeout>
@@ -716,9 +758,22 @@ namespace V380Decoder.src
                   <tt:H264><tt:GovLength>30</tt:GovLength><tt:H264Profile>High</tt:H264Profile></tt:H264>
                   <tt:SessionTimeout>PT60S</tt:SessionTimeout>
                 </trt:Configurations>
+                <trt:Configurations token=""VideoEnc_2"">
+                  <tt:Name>H264</tt:Name>
+                  <tt:UseCount>1</tt:UseCount>
+                  <tt:Encoding>H264</tt:Encoding>
+                  <tt:Resolution><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:Resolution>
+                  <tt:RateControl>
+                    <tt:FrameRateLimit>25</tt:FrameRateLimit>
+                    <tt:EncodingInterval>1</tt:EncodingInterval>
+                    <tt:BitrateLimit>4096</tt:BitrateLimit>
+                  </tt:RateControl>
+                  <tt:H264><tt:GovLength>30</tt:GovLength><tt:H264Profile>High</tt:H264Profile></tt:H264>
+                  <tt:SessionTimeout>PT60S</tt:SessionTimeout>
+                </trt:Configurations>
               </trt:GetVideoEncoderConfigurationsResponse>");
 
-    private static string RespGetVideoEncoderConfig() => Envelope(@"
+    private static string RespGetVideoEncoderConfig(string body) => SubIf(body, Envelope(@"
               <trt:GetVideoEncoderConfigurationResponse>
                 <trt:Configuration token=""VideoEnc_1"">
                   <tt:Name>H264</tt:Name>
@@ -733,7 +788,7 @@ namespace V380Decoder.src
                   <tt:H264><tt:GovLength>30</tt:GovLength><tt:H264Profile>High</tt:H264Profile></tt:H264>
                   <tt:SessionTimeout>PT60S</tt:SessionTimeout>
                 </trt:Configuration>
-              </trt:GetVideoEncoderConfigurationResponse>");
+              </trt:GetVideoEncoderConfigurationResponse>"));
 
     private static string RespGetAudioSourceConfigurations() => Envelope(@"
               <trt:GetAudioSourceConfigurationsResponse>
