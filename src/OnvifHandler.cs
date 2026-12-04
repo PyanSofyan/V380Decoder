@@ -866,10 +866,25 @@ namespace V380Decoder.src
             </s:Body>
             </s:Envelope>";
 
+    // First element inside the SOAP Body, e.g. "GetStreamUri" from <trt:GetStreamUri>.
+    static readonly Regex BodyOperationRegex = new(
+      @"<(?:[\w.-]+:)?Body\b[^>]*>\s*<(?:[\w.-]+:)?([A-Za-z0-9_]+)",
+      RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    static string Operation(string action, string body)
+    {
+      var m = BodyOperationRegex.Match(body ?? "");
+      if (m.Success) return m.Groups[1].Value;
+      return action ?? "";
+    }
+
+    // Match the requested ONVIF operation exactly. A substring search over the whole request
+    // misroutes requests: e.g. many NVRs declare xmlns:wstop="…", which contains "stop", so
+    // GetStreamUri was answered with a PTZ StopResponse. It also let any request that merely
+    // mentioned "GetCapabilities"/"GetScopes" skip WS-Security.
     static bool Contains(string action, string body, string keyword)
     {
-      bool match = action.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-       body.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+      bool match = string.Equals(Operation(action, body), keyword, StringComparison.OrdinalIgnoreCase);
       if (match) LogUtils.debug($"[ONVIF] request: {keyword}");
       return match;
     }
