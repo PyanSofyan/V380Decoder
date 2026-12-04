@@ -307,12 +307,23 @@ namespace V380Decoder.src
             var cmd303 = new byte[256];
             WriteUInt32LE(cmd303, 0, 303);
             WriteUInt16LE(cmd303, 4, 0x3001);
-            return SendData(streamStream, cmd303);
+            if (!SendData(streamStream, cmd303)) return false;
+
+            // Some firmwares (seen on device version 31) send no media until this 16-byte
+            // request follows 303. The V380 Pro app always sends it: cmd 0x2101, 0x1000 at offset 8.
+            var cmd2101 = new byte[16];
+            WriteUInt32LE(cmd2101, 0, 0x2101);
+            WriteUInt32LE(cmd2101, 8, 0x1000);
+            return SendData(streamStream, cmd2101);
         }
 
         public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct)
         {
             bool needDecrypt = deviceVersion > 30;
+
+            // Flow-control ACK state (see the ACK below)
+            uint fragCount = 0;
+            var ackTimer = System.Diagnostics.Stopwatch.StartNew();
 
             var videoFrags = new List<byte>();
             var audioFrags = new List<byte>();
@@ -339,6 +350,8 @@ namespace V380Decoder.src
                         if (!StreamLogin()) break;
                         if (!StartStream()) break;
                         needReconnect = false;
+                        fragCount = 0;
+                        ackTimer.Restart();
                     }
 
                     // 12-byte fragment header
@@ -362,6 +375,20 @@ namespace V380Decoder.src
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
                     if (ReadExact(streamStream, payloadBuf, 0, payLen) < payLen) continue;
+
+                    // Flow-control ACK (cmd 0x138D), as sent by the V380 Pro app: every 30 media
+                    // fragments, with the running fragment count and the ms since the previous ACK.
+                    // Without it some firmwares stop sending after the first burst.
+                    fragCount++;
+                    if (fragCount % 30 == 0)
+                    {
+                        var ack = new byte[16];
+                        WriteUInt32LE(ack, 0, 0x138D);
+                        WriteUInt16LE(ack, 4, (ushort)fragCount);
+                        WriteUInt16LE(ack, 6, (ushort)Math.Min(ackTimer.ElapsedMilliseconds, 65535));
+                        ackTimer.Restart();
+                        SendData(streamStream, ack);
+                    }
 
                     // VIDEO  0x00=I-frame  0x01=P-frame  0x28/0x29=alt-video (fw v32+)
                     if (type == 0x00 || type == 0x01 || type == 0x28 || type == 0x29)
@@ -614,11 +641,18 @@ namespace V380Decoder.src
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (DateTime.UtcNow < deadline && tot < max)
             {
-                if (s.DataAvailable || tot > 0)
+                if (s.DataAvailable)
                 {
                     int n = s.Read(buf, tot, max - tot);
                     if (n <= 0) break;
                     tot += n;
+                }
+                else if (tot > 0)
+                {
+                    // The reply can be shorter than max (e.g. the 32-byte 401 on device version 31).
+                    // Don't block in Read() waiting for bytes the camera won't send until we reply.
+                    Thread.Sleep(30);
+                    if (!s.DataAvailable) break;
                 }
                 else Thread.Sleep(10);
             }
