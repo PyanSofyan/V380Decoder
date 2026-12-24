@@ -255,6 +255,16 @@ docker build -t v380decoder .
 docker run -d --restart unless-stopped --network host v380decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-onvif --enable-api
 ```
 
+### Recreate standalone Docker containers after an update
+
+Use [`scripts/recreate_v380.sh`](scripts/recreate_v380.sh) on a Linux host with a local Docker Engine, Git, and Python 3. It fast-forwards `main`, rebuilds the image and recreates **all standalone containers using the reference container's exact old image ID**. It preserves supported Docker settings and attempts rollback if a replacement fails to start. Existing containers are kept as stopped backups until the startup checks pass. This does not verify live media; check your RTSP streams afterwards.
+
+```sh
+sudo V380_REFERENCE=my-v380-camera ./scripts/recreate_v380.sh
+```
+
+Set `V380_REFERENCE` explicitly. Defaults: `V380_DIR=/opt/v380`, `V380_IMAGE=v380decoder:latest`, `V380_CHECK_SECONDS=5`, and `V380_EXPECTED_REPOSITORY=PyanSofyan/V380Decoder` (override for a trusted fork). The script rejects unexpected Git origins, Compose-managed containers and unsupported mount/network configurations. Review the affected containers and plan for interruption before running.
+
 ## Acknowledgements
 
 - [prsyahmi/v380](https://github.com/prsyahmi/v380) - Original V380 reverse engineering work
