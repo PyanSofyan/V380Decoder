@@ -106,7 +106,7 @@ camera format, so logs from additional models are welcome.
 
 ## Usage Examples
 
-Download Latest [Release](https://github.com/AspirantDrago/V380Decoder/releases/latest)
+Download Latest [Release](https://github.com/PyanSofyan/V380decoder/releases/latest)
 
 ### Find Camera Device
 ```bash
@@ -333,7 +333,7 @@ curl http://192.168.1.3:8080/api/status
 
 2. **Clone repository**
    ```bash
-   git clone https://github.com/AspirantDrago/V380Decoder.git
+   git clone https://github.com/PyanSofyan/V380Decoder.git
    cd V380Decoder
    ```
 
