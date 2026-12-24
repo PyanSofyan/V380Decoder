@@ -25,6 +25,18 @@ if (args.Length > 0)
     string password = ArgParser.GetArg(args, "--password", "");
     string ip = ArgParser.GetArg(args, "--ip", "");
     string source = ArgParser.GetArg(args, "--source", "lan");
+    int relayRefreshMinutes;
+    try
+    {
+        relayRefreshMinutes = ArgParser.GetRelayRefreshMinutes(
+            args, Environment.GetEnvironmentVariable(ArgParser.RelayRefreshEnvironmentVariable));
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 2;
+        return;
+    }
     string output = ArgParser.GetArg(args, "--output", "rtsp");
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
     bool enableApi = ArgParser.GetArg(args, "--enable-api", false);
@@ -80,6 +92,9 @@ if (args.Length > 0)
             return;
         }
         Console.Error.WriteLine($"[V380] using relay server {relayIp}");
+        Console.Error.WriteLine(relayRefreshMinutes == 0
+            ? "[V380] Relay refresh after media silence is disabled"
+            : $"[V380] Relay refresh after {relayRefreshMinutes} minute(s) without media");
     }
 
 
@@ -92,7 +107,8 @@ if (args.Length > 0)
         password,
         sourceStream,
         outputMode,
-        enableMjpeg
+        enableMjpeg,
+        relayRefreshMinutes
     );
 
     RtspServer rtsp = null;
@@ -197,6 +213,9 @@ CONNECTION OPTIONS:
   --source <mode>        Source type: 'lan' or 'cloud' (default: lan)
                          lan   - Direct connection to camera IP
                          cloud - Connection via relay server
+  --relay-refresh-minutes <n>
+                         Rediscover the cloud relay after n minutes without media.
+                         Overrides V380_RELAY_REFRESH_MINUTES (default: 5; 0: disabled).
 
 OUTPUT OPTIONS:
   --output <type>        Output type: 'video', 'audio', or 'rtsp' (default: rtsp)

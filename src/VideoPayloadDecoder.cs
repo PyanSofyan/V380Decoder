@@ -155,8 +155,15 @@ namespace V380Decoder.src
                 return false;
             }
 
-            score = AnnexB.Score(payload, codec) - leadingBytes * 5;
-            return score > int.MinValue;
+            int payloadScore = AnnexB.Score(payload, codec);
+            if (payloadScore == int.MinValue)
+            {
+                score = int.MinValue;
+                return false;
+            }
+
+            score = payloadScore - leadingBytes * 5;
+            return true;
         }
 
         private void Decrypt(byte[] data, VideoDecryptMode mode)

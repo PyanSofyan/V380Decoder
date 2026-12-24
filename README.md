@@ -91,6 +91,7 @@ camera format, so logs from additional models are welcome.
 | `--ip` | - | ⚠️ If LAN | Camera IP address (required for LAN source) |
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
+| `--relay-refresh-minutes` | `5` | No | Cloud relay rediscovery after this many minutes without media. `0` disables it. |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
@@ -157,6 +158,13 @@ decryption layout, for example:
 [VIDEO] codec=H265 decrypt=FullBlocks header=16
 [RTSP] video codec=H265
 ```
+
+Use `--relay-refresh-minutes 8` or set `V380_RELAY_REFRESH_MINUTES=8` in the
+container environment (for example, `docker run -e V380_RELAY_REFRESH_MINUTES=8 …`).
+The command-line option takes precedence. Values are whole minutes, with a
+default of `5`. A value of `0` disables reconnects triggered by the media
+silence timer and relay rediscovery. Reconnects after a dropped connection
+still use the current relay. The setting applies only to cloud sources.
 
 If the media protocol version is absent from a relay response, the decoder
 validates Annex-B NAL units and automatically chooses between the version-20
@@ -292,6 +300,7 @@ curl -X POST http://192.168.1.3:8080/api/light/on
 curl -X POST http://192.168.1.3:8080/api/light/off
 curl -X POST http://192.168.1.3:8080/api/light/auto
 ```
+
 **Siren:**
 ```bash
 curl -X POST "http://192.168.1.3:8080/api/siren/on?seconds=10"   # sound for 10 s (default 5, max 300)
@@ -303,7 +312,6 @@ Both endpoints return HTTP 503 when the command could not be sent (no active str
 
 > Tested only on firmware (device version) 32, model `HsXMQQFC`, over the cloud relay. LAN mode and
 > device-version 31 cameras are not verified; opcode `0xb9` may not exist on other models.
-
 
 **Image Mode:**
 ```bash

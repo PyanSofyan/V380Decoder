@@ -2,6 +2,21 @@ namespace V380Decoder.src
 {
     public class ArgParser
     {
+        internal const int DefaultRelayRefreshMinutes = 5;
+        internal const string RelayRefreshOption = "--relay-refresh-minutes";
+        internal const string RelayRefreshEnvironmentVariable = "V380_RELAY_REFRESH_MINUTES";
+
+        internal static int GetRelayRefreshMinutes(string[] args, string environmentValue)
+        {
+            string option = GetArg<string>(args, RelayRefreshOption, null);
+            string value = option ?? environmentValue;
+            if (value == null) return DefaultRelayRefreshMinutes;
+            if (int.TryParse(value, out int minutes) && minutes >= 0) return minutes;
+
+            string setting = option != null ? RelayRefreshOption : RelayRefreshEnvironmentVariable;
+            throw new ArgumentException($"{setting} must be a non-negative whole number of minutes.");
+        }
+
         public static T GetArg<T>(string[] args, string key, T defaultValue)
         {
             for (int i = 0; i < args.Length; i++)
