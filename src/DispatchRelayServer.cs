@@ -13,7 +13,7 @@ namespace V380Decoder.src
             TypeInfoResolver = AppJsonSerializerContext.Default,
             PropertyNameCaseInsensitive = true
         };
-        public static async Task<string> GetServerIPAsync(int deviceId)
+        public static async Task<string> GetServerIPAsync(int deviceId, CancellationToken cancellationToken = default)
         {
             long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             int platform = 10001; // 20001 pano device
@@ -32,18 +32,18 @@ namespace V380Decoder.src
             var content = new StringContent(json, Encoding.UTF8, "application/json");
 
             using var client = new HttpClient();
-            var response = await client.PostAsync(dispatchUrl, content);
+            var response = await client.PostAsync(dispatchUrl, content, cancellationToken);
             if (!response.IsSuccessStatusCode)
                 return string.Empty;
 
-            string responseBody = await response.Content.ReadAsStringAsync();
+            string responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
             DispatchResult result = JsonSerializer.Deserialize<DispatchResult>(responseBody, _jsonOptions);
             if (result.code != 2000)
                 return string.Empty;
 
             foreach (var item in result.data)
             {
-                if (await IsServerReachableAsync(item.ip, 8800))
+                if (await IsServerReachableAsync(item.ip, 8800, cancellationToken))
                 {
                     return item.ip;
                 }
@@ -59,22 +59,17 @@ namespace V380Decoder.src
         }
 
 
-        private static async Task<bool> IsServerReachableAsync(string ip, int port, int timeoutMs = 3000)
+        private static async Task<bool> IsServerReachableAsync(string ip, int port, CancellationToken cancellationToken, int timeoutMs = 3000)
         {
             using var client = new TcpClient();
             try
             {
-                var connectTask = client.ConnectAsync(ip, port);
-                var timeoutTask = Task.Delay(timeoutMs);
-                var completedTask = await Task.WhenAny(connectTask, timeoutTask);
-
-                if (completedTask == connectTask && client.Connected)
-                {
-                    return true;
-                }
-                return false;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(timeoutMs);
+                await client.ConnectAsync(ip, port, timeout.Token);
+                return client.Connected;
             }
-            catch
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
                 return false;
             }

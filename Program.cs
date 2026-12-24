@@ -25,6 +25,18 @@ if (args.Length > 0)
     string password = ArgParser.GetArg(args, "--password", "");
     string ip = ArgParser.GetArg(args, "--ip", "");
     string source = ArgParser.GetArg(args, "--source", "lan");
+    int relayRefreshMinutes;
+    try
+    {
+        relayRefreshMinutes = ArgParser.GetRelayRefreshMinutes(
+            args, Environment.GetEnvironmentVariable(ArgParser.RelayRefreshEnvironmentVariable));
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 2;
+        return;
+    }
     string output = ArgParser.GetArg(args, "--output", "rtsp");
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
     bool enableApi = ArgParser.GetArg(args, "--enable-api", false);
@@ -33,6 +45,9 @@ if (args.Length > 0)
     int httpPort = ArgParser.GetArg(args, "--http-port", 8080);
     bool secure = ArgParser.GetArg(args, "--secure", false);
     bool debug = ArgParser.GetArg(args, "--debug", false);
+    string cameraName = CameraName.Validate(ArgParser.GetArg(args, "--camera-name", "V380"));
+    string onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
+    string advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
 
     if (source.Equals("lan", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(ip))
     {
@@ -77,6 +92,9 @@ if (args.Length > 0)
             return;
         }
         Console.Error.WriteLine($"[V380] using relay server {relayIp}");
+        Console.Error.WriteLine(relayRefreshMinutes == 0
+            ? "[V380] Relay refresh after media silence is disabled"
+            : $"[V380] Relay refresh after {relayRefreshMinutes} minute(s) without media");
     }
 
 
@@ -89,7 +107,8 @@ if (args.Length > 0)
         password,
         sourceStream,
         outputMode,
-        enableMjpeg
+        enableMjpeg,
+        relayRefreshMinutes
     );
 
     RtspServer rtsp = null;
@@ -100,7 +119,8 @@ if (args.Length > 0)
             rtspPort,
             secure,
             username,
-            password);
+            password,
+            cameraName);
         rtsp.Start();
 
         webServer = new(
@@ -112,14 +132,18 @@ if (args.Length > 0)
             enableMjpeg,
             secure,
             username,
-            password);
+            password,
+            onvifUrl,
+            advertisedRtspUrl,
+            cameraName,
+            rtsp);
         webServer.Start();
     }
 
     OnvifDiscovery onvifDiscovery = null;
-    if (enableOnvif)
+    if (enableOnvif && outputMode == OutputMode.Rtsp)
     {
-        onvifDiscovery = new(httpPort);
+        onvifDiscovery = new(httpPort, client.GetDeviceId(), onvifUrl, cameraName);
         onvifDiscovery.Start();
     }
 
@@ -189,6 +213,9 @@ CONNECTION OPTIONS:
   --source <mode>        Source type: 'lan' or 'cloud' (default: lan)
                          lan   - Direct connection to camera IP
                          cloud - Connection via relay server
+  --relay-refresh-minutes <n>
+                         Rediscover the cloud relay after n minutes without media.
+                         Overrides V380_RELAY_REFRESH_MINUTES (default: 5; 0: disabled).
 
 OUTPUT OPTIONS:
   --output <type>        Output type: 'video', 'audio', or 'rtsp' (default: rtsp)
@@ -200,6 +227,7 @@ OUTPUT OPTIONS:
                          Example: --rtsp-port 8554
 
 SERVER OPTIONS:
+  --camera-name <text>   Camera name for ONVIF and RTSP (default: V380)
   --enable-api           Enable web API server (default: false)
                          Provides REST API and web UI for camera control
   
@@ -209,6 +237,9 @@ SERVER OPTIONS:
   --enable-onvif         Enable ONVIF server (experimental) (default: false)
                          Works only with --output rtsp
                          Tested with Onvif Device Manager (ODM)
+
+  --onvif-url <url>      Public HTTP base URL advertised by ONVIF, e.g. http://192.168.1.3:8080
+  --rtsp-url <url>       Public RTSP URI when published ports differ, e.g. rtsp://192.168.1.3:8554/live
 
   --enable-mjpeg         Enable MJPEG stream for access through browser.
 
