@@ -27,6 +27,7 @@ namespace V380Decoder.src
         private readonly DigestAuthentication onvifDigest = new();
         private readonly OnvifClock onvifClock = new();
         private readonly string advertisedHttpUrl, advertisedRtspUrl;
+        private readonly string cameraName;
         internal int BoundPort => new Uri(app.Urls.First()).Port;
         public WebServer(
             int httpPort,
@@ -39,7 +40,8 @@ namespace V380Decoder.src
             string username,
             string password,
             string advertisedHttpUrl = null,
-            string advertisedRtspUrl = null)
+            string advertisedRtspUrl = null,
+            string cameraName = null)
         {
             this.httpPort = httpPort;
             this.rtspPort = rtspPort;
@@ -52,6 +54,7 @@ namespace V380Decoder.src
             this.password = password;
             this.advertisedHttpUrl = advertisedHttpUrl;
             this.advertisedRtspUrl = advertisedRtspUrl;
+            this.cameraName = CameraName.Validate(cameraName);
         }
 
         public void Start()
@@ -214,6 +217,7 @@ namespace V380Decoder.src
                 return;
             }
             ctx.Items[OnvifClock.ContextKey] = onvifClock;
+            if (cameraName != null) ctx.Items[CameraName.ContextKey] = cameraName;
             if (advertisedHttpUrl != null) ctx.Items[OnvifEndpoints.HttpKey] = advertisedHttpUrl;
             if (advertisedRtspUrl != null) ctx.Items[OnvifEndpoints.RtspKey] = advertisedRtspUrl;
             bool transportAuthenticated = false;
@@ -233,7 +237,8 @@ namespace V380Decoder.src
                 }
             }
             if (client != null && !client.StreamInfo.Known &&
-                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration")
+                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
+                    "GetOSDs" or "GetOSD" or "GetOSDOptions")
             {
                 try { await client.VideoReady.WaitAsync(TimeSpan.FromSeconds(3), ctx.RequestAborted); }
                 catch (TimeoutException)
@@ -252,7 +257,7 @@ namespace V380Decoder.src
             if (ctx.Response.StatusCode >= 400)
                 Console.Error.WriteLine($"[ONVIF] {request.Action} status={ctx.Response.StatusCode} " +
                     XDocument.Parse(response).Descendants().FirstOrDefault(e => e.Name.LocalName is "Text" or "faultstring")?.Value);
-            else if (request.Action is "GetServices" or "GetProfiles" or "GetStreamUri")
+            else if (request.Action is "GetServices" or "GetProfiles" or "GetStreamUri" or "GetOSDs" or "GetOSD" or "GetOSDOptions")
                 Console.Error.WriteLine($"[ONVIF] {request.Namespace}/{request.Action} status={ctx.Response.StatusCode}");
             else LogUtils.debug($"[ONVIF] {request.Namespace}/{request.Action} status={ctx.Response.StatusCode}");
             await ctx.Response.WriteAsync(response);
