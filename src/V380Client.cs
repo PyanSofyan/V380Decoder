@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -7,6 +8,12 @@ namespace V380Decoder.src
     public class V380Client : IDisposable
     {
         public SnapshotManager snapshotManager { get; private set; }
+        private readonly CameraMonitoring monitoring = new();
+
+        internal CameraMetricsSnapshot GetMetrics(string cameraName, RtspServer rtsp, int httpPort, int rtspPort) =>
+            monitoring.Snapshot(deviceId.ToString(), cameraName, ip, port,
+                source == SourceStream.Cloud ? "cloud" : "lan", StreamInfo, deviceInfo,
+                rtsp, httpPort, rtspPort);
         private TcpClient authClient, streamClient;
         private NetworkStream authStream, streamStream;
         private readonly string ip;
@@ -21,8 +28,33 @@ namespace V380Decoder.src
         private int frameWidth = 1280;
         private int frameheight = 720;
         private byte[] aesKey = new byte[16];
-        private bool needReconnect = false;
+        private volatile bool needReconnect;
+        private readonly object streamSendLock = new();
+        private bool streamReady;
         private DeviceInfo deviceInfo;
+        private readonly VideoPayloadDecoder videoPayloadDecoder;
+        private readonly AudioPayloadDecoder audioPayloadDecoder;
+        private bool reportedExtendedAudio;
+        private VideoStreamInfo streamInfo = new(VideoCodec.H264, 1280, 720, 12, false);
+        private readonly TaskCompletionSource videoReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal VideoStreamInfo StreamInfo => Volatile.Read(ref streamInfo);
+        internal Task VideoReady => videoReady.Task;
+
+        internal void UpdateVideoInfo(byte[] payload, VideoCodec codec, int rate, bool keyframe)
+        {
+            var previous = StreamInfo;
+            if (codec == VideoCodec.H265 && (keyframe || !previous.Known))
+                AnnexB.Parse(payload, codec, (type, nal) =>
+                {
+                    if (type == 33 && HevcSpsParser.TryGetDimensions(nal, out int width, out int height))
+                    { frameWidth = width; frameheight = height; }
+                });
+            int fps = rate is > 0 and <= 120 ? rate : 12;
+            var next = new VideoStreamInfo(codec, frameWidth, frameheight, fps);
+            if (next != previous) Volatile.Write(ref streamInfo, next);
+            videoReady.TrySetResult();
+        }
+
 
 
         public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg)
@@ -35,6 +67,8 @@ namespace V380Decoder.src
             this.source = source;
             this.mode = mode;
             this.enableMjpeg = enableMjpeg;
+            videoPayloadDecoder = new VideoPayloadDecoder(aesKey);
+            audioPayloadDecoder = new AudioPayloadDecoder(aesKey);
             snapshotManager = new SnapshotManager();
             snapshotManager.SetMjpegActive(enableMjpeg);
         }
@@ -42,49 +76,76 @@ namespace V380Decoder.src
         public void Run(RtspServer rtsp, CancellationToken ct)
         {
             SetDeviceInfo();
+            RunConnectionLoop(rtsp, ct);
+        }
+
+        internal void RunConnectionLoop(RtspServer rtsp, CancellationToken ct)
+        {
+            int retryDelayMs = 1000;
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    int auth = GetAuthTicket();
-                    if (auth == 0) continue;
-                    if (auth == -1) break;
-
-                    if (!StreamLogin())
+                    monitoring.BeginConnection();
+                    var authWatch = Stopwatch.StartNew();
+                    int auth = GetAuthTicket(ct);
+                    monitoring.SetAuthDuration(authWatch.ElapsedMilliseconds);
+                    if (auth != 1)
                     {
-                        Console.Error.WriteLine("[STREAM] Retrying...");
-                        streamStream?.Close(); streamClient?.Close();
-                        continue;
+                        monitoring.AuthenticationFailed(auth == -1);
+                        if (auth == -1) break;
                     }
-
-                    if (!StartStream())
+                    else
                     {
-                        Console.Error.WriteLine("[STREAM] Retrying...");
-                        continue;
+                        monitoring.Authenticated(deviceVersion);
+                        var streamLoginWatch = Stopwatch.StartNew();
+                        bool streamLoggedIn = StreamLogin(ct);
+                        monitoring.SetStreamLoginDuration(streamLoginWatch.ElapsedMilliseconds);
+                        if (!streamLoggedIn)
+                        {
+                            monitoring.StreamLoginFailed();
+                        }
+                        else
+                        {
+                            monitoring.SetCommunicationVersion(communicationVersion);
+                            if (!StartStream())
+                            {
+                                monitoring.StreamLoginFailed();
+                            }
+                            else
+                            {
+                                monitoring.Streaming();
+                                var liveTime = Stopwatch.StartNew();
+                                ReceiveFrames(mode, rtsp, ct);
+                                if (liveTime.Elapsed >= TimeSpan.FromSeconds(30)) retryDelayMs = 1000;
+                            }
+                        }
                     }
-
-                    ReceiveFrames(mode, rtsp, ct);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    Console.Error.WriteLine("[STREAM] Operation cancelled");
                     break;
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"[ERROR] Fatal error: {ex.Message}");
-                    Console.Error.WriteLine($"[ERROR] Stack trace: {ex.StackTrace}");
-                    Thread.Sleep(3000);
+                    monitoring.ReceiveError();
+                    Console.Error.WriteLine($"[STREAM] {ex.Message}");
                 }
                 finally
                 {
-                    Console.Error.WriteLine("[STREAM] Closing connection...");
-                    streamStream?.Close(); streamClient?.Close();
+                    monitoring.Disconnected();
+                    CloseStreamConnection();
                 }
+                if (ct.IsCancellationRequested) break;
+                monitoring.Reconnecting();
+                Console.Error.WriteLine($"[STREAM] Reconnecting with fresh authentication in {retryDelayMs / 1000}s");
+                if (ct.WaitHandle.WaitOne(retryDelayMs)) break;
+                retryDelayMs = Math.Min(retryDelayMs * 2, 15000);
             }
+            monitoring.Stopped();
         }
 
-        public int GetAuthTicket()
+        public int GetAuthTicket(CancellationToken ct = default)
         {
             try
             {
@@ -129,7 +190,7 @@ namespace V380Decoder.src
                     return 0;
                 }
 
-                var resp = ReceiveData(authStream, 256);
+                var resp = CameraResponseReader.Read(authClient, 256, 256, ct);
                 if (resp == null || resp.Length < 256)
                 {
                     Console.Error.WriteLine("[AUTH] failed receive response. retrying...");
@@ -143,7 +204,7 @@ namespace V380Decoder.src
                     return 0;
                 }
                 uint loginResult = ReadUInt32LE(resp, 4);
-                if (loginResult != 1001)
+                if (loginResult is not (1001 or 1002))
                 {
                     if (loginResult == 1011)
                         Console.Error.WriteLine($"[AUTH] invalid username. exiting...");
@@ -152,7 +213,7 @@ namespace V380Decoder.src
                     else if (loginResult == 1018)
                         Console.Error.WriteLine($"[AUTH] invalid device id. exiting...");
                     else
-                        Console.Error.WriteLine($"[AUTH] login failed result: {loginResult} (expected 1001). exiting...");
+                        Console.Error.WriteLine($"[AUTH] login failed result: {loginResult} (expected 1001 or 1002). exiting...");
 
                     return -1;
                 }
@@ -183,6 +244,7 @@ namespace V380Decoder.src
                 LogUtils.debug($"[AUTH] domain: {domain}");
 
                 deviceVersion = version;
+                monitoring.SetDeviceIdentity(deviceType, camType, (int)vendorId);
                 sessionId = session;
                 authTicket = ticket;
 
@@ -202,13 +264,17 @@ namespace V380Decoder.src
         }
 
 
-        public bool StreamLogin()
+        public bool StreamLogin(CancellationToken ct = default)
         {
+            CloseStreamConnection();
+            needReconnect = false;
+            communicationVersion = 0;
             streamClient = new TcpClient
             {
                 NoDelay = true,
                 ReceiveBufferSize = 0x20000,
-                SendBufferSize = 0x10000
+                SendBufferSize = 0x10000,
+                SendTimeout = 3000
             };
             var r = streamClient.BeginConnect(ip, port, null, null);
             if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
@@ -216,7 +282,6 @@ namespace V380Decoder.src
                 Console.Error.WriteLine("[STREAM] failed connecting to socket. retrying...");
                 return false;
             }
-            ;
             streamClient.EndConnect(r);
             streamStream = streamClient.GetStream();
 
@@ -251,7 +316,7 @@ namespace V380Decoder.src
                 return false;
             }
 
-            var resp401 = ReceiveData(streamStream, 412);
+            var resp401 = CameraResponseReader.Read(streamClient, 412, 8, ct);
 
             if (resp401 == null || resp401.Length < 8)
             {
@@ -266,7 +331,7 @@ namespace V380Decoder.src
             }
 
             int result = (int)ReadUInt32LE(resp401, 4);
-            if (result == -11 || result == -12)
+            if (result < 0)
             {
                 Console.Error.WriteLine($"[STREAM] login failed result={result}");
                 return false;
@@ -274,30 +339,49 @@ namespace V380Decoder.src
 
             LogUtils.debug($"[STREAM] login response success");
             LogUtils.debug($"[STREAM] login cmd: {respCmd}");
-            if (source == SourceStream.Lan)
+
+            // The relay returns the same media protocol version field as a LAN
+            // camera. This used to be parsed only for LAN, leaving cloud streams
+            // at version 0 and selecting the wrong AES layout for version 21.
+            if (resp401.Length >= 10)
             {
                 ushort version = ReadUInt16LE(resp401, 8);
-                uint width = ReadUInt32LE(resp401, 10);
-                uint height = ReadUInt32LE(resp401, 14);
-                uint maxPackSize = ReadUInt32LE(resp401, 18);
-                byte audioFreq = resp401[22];
-                byte audioBits = resp401[23];
-                byte audioChannels = resp401[24];
-                communicationVersion = version;
-                frameWidth = (int)width;
-                frameheight = (int)height;
                 LogUtils.debug($"[STREAM] login result: {result}");
                 LogUtils.debug($"[STREAM] login version: {version}");
-                LogUtils.debug($"[STREAM] login width: {width}");
-                LogUtils.debug($"[STREAM] login height: {height}");
-                LogUtils.debug($"[STREAM] login maxPackSize: {maxPackSize}");
-                LogUtils.debug($"[STREAM] login audioFreq: {audioFreq}");
-                LogUtils.debug($"[STREAM] login audioBits: {audioBits}");
-                LogUtils.debug($"[STREAM] login audioChannels: {audioChannels}");
+
+                if (version is 20 or 21)
+                    communicationVersion = version;
+
+                if (resp401.Length >= 25)
+                {
+                    uint width = ReadUInt32LE(resp401, 10);
+                    uint height = ReadUInt32LE(resp401, 14);
+                    uint maxPackSize = ReadUInt32LE(resp401, 18);
+                    byte audioFreq = resp401[22];
+                    byte audioBits = resp401[23];
+                    byte audioChannels = resp401[24];
+
+                    if (width is >= 160 and <= 16384 && height is >= 120 and <= 16384)
+                    {
+                        frameWidth = (int)width;
+                        frameheight = (int)height;
+                    }
+
+                    LogUtils.debug($"[STREAM] login width: {width}");
+                    LogUtils.debug($"[STREAM] login height: {height}");
+                    LogUtils.debug($"[STREAM] login maxPackSize: {maxPackSize}");
+                    LogUtils.debug($"[STREAM] login audioFreq: {audioFreq}");
+                    LogUtils.debug($"[STREAM] login audioBits: {audioBits}");
+                    LogUtils.debug($"[STREAM] login audioChannels: {audioChannels}");
+                }
             }
 
+            videoPayloadDecoder.Reset(communicationVersion);
+            audioPayloadDecoder.Reset();
+            reportedExtendedAudio = false;
+
             if (deviceVersion > 30) GenerateMediaKey(authTicket);
-            Console.Error.WriteLine($"[STREAM] login OK");
+            Console.Error.WriteLine($"[STREAM] login OK communicationVersion={communicationVersion} responseBytes={resp401.Length}");
             return true;
         }
 
@@ -307,16 +391,18 @@ namespace V380Decoder.src
             var cmd303 = new byte[256];
             WriteUInt32LE(cmd303, 0, 303);
             WriteUInt16LE(cmd303, 4, 0x3001);
-            return SendData(streamStream, cmd303);
+            lock (streamSendLock)
+            {
+                streamReady = streamStream != null && SendData(streamStream, cmd303);
+                return streamReady;
+            }
         }
 
         public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct)
         {
             bool needDecrypt = deviceVersion > 30;
-
-            var videoFrags = new List<byte>();
-            var audioFrags = new List<byte>();
-            ushort videoTotal = 0, audioTotal = 0;
+            var videoAssembler = new FragmentAssembler("VIDEO");
+            var audioAssembler = new FragmentAssembler("AUDIO");
 
             var header12 = new byte[12];
             var payloadBuf = new byte[65536];
@@ -332,20 +418,14 @@ namespace V380Decoder.src
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    if (needReconnect)
-                    {
-                        Console.Error.WriteLine($"[STREAM] lost, reconnecting... ");
-                        try { streamStream?.Close(); streamClient?.Close(); } catch { }
-                        if (!StreamLogin()) break;
-                        if (!StartStream()) break;
-                        needReconnect = false;
-                    }
+                    if (needReconnect) break;
 
                     // 12-byte fragment header
-                    if (ReadExact(streamStream, header12, 0, 12) < 12) continue;
+                    CameraResponseReader.ReadExactly(streamClient, header12, 0, 12, ct);
 
                     if (header12[0] != 0x7F)
                     {
+                        monitoring.InvalidHeader();
                         continue;
                     }
 
@@ -356,157 +436,42 @@ namespace V380Decoder.src
 
                     if (payLen == 0 || payLen > 20000 || totalFrame == 0 || curFrame >= totalFrame)
                     {
+                        monitoring.InvalidHeader();
                         Console.Error.WriteLine($"[SKIP] invalid header type=0x{type:X2} total={totalFrame} cur={curFrame} len={payLen}");
                         continue;
                     }
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
-                    if (ReadExact(streamStream, payloadBuf, 0, payLen) < payLen) continue;
+                    CameraResponseReader.ReadExactly(streamClient, payloadBuf, 0, payLen, ct);
+                    monitoring.PacketReceived(payLen);
 
-                    // VIDEO  0x00=I-frame  0x01=P-frame  0x28/0x29=alt-video (fw v32+)
-                    if (type == 0x00 || type == 0x01 || type == 0x28 || type == 0x29)
-                    {
-                        if (curFrame == 0) { videoFrags.Clear(); videoTotal = totalFrame; }
-                        if (totalFrame != videoTotal) { videoFrags.Clear(); videoTotal = totalFrame; }
-
-                        videoFrags.AddRange(payloadBuf.AsSpan(0, payLen));
-
-                        if (curFrame != totalFrame - 1) continue;
-                        if (videoFrags.Count < 16) { videoFrags.Clear(); continue; }
-
-                        byte[] full = videoFrags.ToArray();
-                        videoFrags.Clear();
-
-                        byte[] payload;
-                        bool isIFrame;
-
-                        //parse inner 16-byte frame header
-                        uint frameId = ReadUInt32LE(full, 0);
-                        ushort frameType = ReadUInt16LE(full, 4);
-                        ushort frameRate = ReadUInt16LE(full, 6);
-                        ulong timestamp = ReadUInt64LE(full, 8);
-
-                        payload = new byte[full.Length - 16];
-                        Array.Copy(full, 16, payload, 0, payload.Length);
-                        isIFrame = type == 0x00 || type == 0x28;
-
-                        if (needDecrypt)
-                        {
-                            if (communicationVersion == 21)
-                                DecryptMediaPre2k(payload, payload.Length, 1);
-                            else
-                                DecryptVideoFrame(payload, payload.Length);
-                        }
-
-                        // Search for H.264/H.265 Annex-B start code within first 16 bytes
-                        int scPos = -1;
-                        int searchEnd = Math.Min(16, payload.Length - 3);
-                        for (int i = 0; i < searchEnd; i++)
-                        {
-                            if (payload[i] == 0 && payload[i + 1] == 0 && payload[i + 2] == 1)
-                            {
-                                scPos = i;
-                                if (i > 0 && payload[i - 1] == 0)
-                                    scPos = i - 1;
-                                break;
-                            }
-                        }
-
-                        if (scPos < 0)
-                        {
-                            Console.Error.WriteLine($"[VIDEO] bad start code, len={payload.Length}");
-                            continue;
-                        }
-
-                        if (scPos > 0)
-                        {
-                            byte[] trimmed = new byte[payload.Length - scPos];
-                            Array.Copy(payload, scPos, trimmed, 0, trimmed.Length);
-                            payload = trimmed;
-                        }
-
-                        snapshotManager.UpdateFrame(payload, frameWidth, frameheight, isIFrame: type == 0x00);
-
-                        var fd = new FrameData
-                        {
-                            RawType = type,
-                            FrameId = frameId,
-                            FrameType = frameType,
-                            FrameRate = frameRate,
-                            Timestamp = timestamp,
-                            Payload = payload
-                        };
-
-                        if (mode == OutputMode.Video)
-                        {
-                            stdout.Write(payload, 0, payload.Length);
-                            stdout.Flush();
-                        }
-                        else if (mode == OutputMode.Rtsp)
-                        {
-                            rtsp?.PushVideo(fd);
-                        }
-                    }
-
-                    // AUDIO  0x1A
-                    else if (type == 0x1A)
-                    {
-                        if (curFrame == 0) { audioFrags.Clear(); audioTotal = totalFrame; }
-                        if (totalFrame != audioTotal) { audioFrags.Clear(); audioTotal = totalFrame; }
-
-                        audioFrags.AddRange(payloadBuf.AsSpan(0, payLen));
-
-                        if (curFrame != totalFrame - 1) continue;
-                        if (audioFrags.Count < 16) { audioFrags.Clear(); continue; }
-
-                        byte[] full = audioFrags.ToArray();
-                        audioFrags.Clear();
-
-                        //parse inner 16-byte frame header
-                        uint frameId = ReadUInt32LE(full, 0);
-                        ushort frameType = ReadUInt16LE(full, 4);
-                        ushort frameRate = ReadUInt16LE(full, 6);
-                        ulong timestamp = ReadUInt64LE(full, 8);
-
-                        byte[] payload = new byte[full.Length - 16];
-                        Array.Copy(full, 16, payload, 0, payload.Length);
-
-                        if (needDecrypt)
-                        {
-                            if (communicationVersion == 21)
-                                DecryptMediaPre2k(payload, payload.Length, 1);
-                            else
-                                DecryptAudioFrame(payload, payload.Length);
-                        }
-
-                        var fd = new FrameData
-                        {
-                            RawType = type,
-                            FrameId = frameId,
-                            FrameType = frameType,
-                            FrameRate = frameRate,
-                            Timestamp = timestamp,
-                            Payload = payload
-                        };
-
-                        if (mode == OutputMode.Audio)
-                        {
-                            stdout.Write(payload, 0, payload.Length);
-                            stdout.Flush();
-                        }
-                        else if (mode == OutputMode.Rtsp)
-                        {
-                            rtsp?.PushAudio(fd);
-                        }
-                    }
-                    else if (type == 0x5B)
+                    if (type == 0x5B)
                     {
                         continue;
                     }
-                    else
+
+                    // Legacy cameras use 0x00/0x01 for H.264. Newer HEVC
+                    // cameras use 0x28/0x29 for key/inter frames.
+                    if (type is 0x00 or 0x01 or 0x28 or 0x29)
                     {
-                        Console.Error.WriteLine($"[FRAME] unknown type=0x{type:X2} len={payLen}");
+                        if (videoAssembler.TryAppend(
+                                type, totalFrame, curFrame, payloadBuf, payLen, out byte[] full))
+                            HandleVideoFrame(type, full, needDecrypt, mode, rtsp, stdout);
+                        continue;
                     }
+
+                    // 0x1A is legacy PCMA. Type 0x16 can carry IMA ADPCM;
+                    // select its media offset before decrypting, not after.
+                    if (type is 0x1A or 0x16)
+                    {
+                        if (audioAssembler.TryAppend(
+                                type, totalFrame, curFrame, payloadBuf, payLen, out byte[] full))
+                            HandleAudioFrame(type, full, needDecrypt, mode, rtsp, stdout);
+                        continue;
+                    }
+
+                    monitoring.UnknownPacket();
+                    Console.Error.WriteLine($"[FRAME] unknown type=0x{type:X2} len={payLen}");
                 }
             }
             catch (OperationCanceledException)
@@ -515,18 +480,166 @@ namespace V380Decoder.src
             }
             catch (Exception ex)
             {
+                monitoring.ReceiveError();
                 Console.Error.WriteLine($"[RECV] {ex.Message}");
             }
         }
 
-        private void DecryptVideoFrame(byte[] data, int length)
+        private void HandleVideoFrame(
+            byte rawType,
+            byte[] full,
+            bool needDecrypt,
+            OutputMode outputMode,
+            RtspServer rtsp,
+            Stream stdout)
         {
-            using var aes = Aes.Create();
-            aes.Key = aesKey; aes.Mode = CipherMode.ECB; aes.Padding = PaddingMode.None;
-            using var dec = aes.CreateDecryptor();
-            for (int offset = 0; offset + 64 <= length; offset += 80)
-                for (int i = 0; i < 4; i++)
-                    dec.TransformBlock(data, offset + i * 16, 16, data, offset + i * 16);
+            if (full.Length <= 16)
+            {
+                monitoring.VideoDecodeError();
+                Console.Error.WriteLine($"[VIDEO] short frame type=0x{rawType:X2} len={full.Length}");
+                return;
+            }
+
+            VideoCodec codec = rawType is 0x28 or 0x29
+                ? VideoCodec.H265
+                : VideoCodec.H264;
+
+            if (!TryExtractVideoPayload(full, codec, needDecrypt, out byte[] payload))
+            {
+                monitoring.VideoDecodeError();
+                Console.Error.WriteLine(
+                    $"[VIDEO] no valid {codec} Annex-B payload type=0x{rawType:X2} len={full.Length}");
+                return;
+            }
+
+            uint frameId = ReadUInt32LE(full, 0);
+            ushort frameType = ReadUInt16LE(full, 4);
+            ushort frameRate = ReadUInt16LE(full, 6);
+            ulong timestamp = ReadUInt64LE(full, 8);
+            bool isKeyframe = rawType is 0x00 or 0x28;
+
+            UpdateVideoInfo(payload, codec, frameRate, isKeyframe);
+            monitoring.VideoDecoded(payload.Length, isKeyframe,
+                videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
+                videoPayloadDecoder.SelectedHeaderSize, videoPayloadDecoder.LastScore);
+            snapshotManager.UpdateFrame(
+                payload, frameWidth, frameheight, isKeyframe, codec);
+
+            var frame = new FrameData
+            {
+                RawType = rawType,
+                FrameId = frameId,
+                FrameType = frameType,
+                FrameRate = frameRate,
+                Timestamp = timestamp,
+                Codec = codec,
+                Payload = payload
+            };
+
+            if (outputMode == OutputMode.Video)
+            {
+                stdout?.Write(payload, 0, payload.Length);
+                stdout?.Flush();
+            }
+            else if (outputMode == OutputMode.Rtsp)
+            {
+                rtsp?.PushVideo(frame);
+            }
+        }
+
+        private void HandleAudioFrame(
+            byte rawType,
+            byte[] full,
+            bool needDecrypt,
+            OutputMode outputMode,
+            RtspServer rtsp,
+            Stream stdout)
+        {
+            if (full.Length <= 16)
+            {
+                monitoring.AudioSkipped();
+                return;
+            }
+
+            uint frameId = ReadUInt32LE(full, 0);
+            ushort frameType = ReadUInt16LE(full, 4);
+            ushort frameRate = ReadUInt16LE(full, 6);
+            ulong timestamp = ReadUInt64LE(full, 8);
+
+            byte[] payload;
+            if (rawType == 0x16)
+            {
+                if (!audioPayloadDecoder.TryDecodeIma(full, needDecrypt, out payload, out bool changed))
+                {
+                    monitoring.AudioSkipped();
+                    if (audioPayloadDecoder.HeaderSize == 0 && !reportedExtendedAudio)
+                    {
+                        Console.Error.WriteLine(
+                            $"[AUDIO] unsupported 0x16 layout bytes={full.Length} " +
+                            $"communicationVersion={communicationVersion}; expected mono IMA blocks");
+                        reportedExtendedAudio = true;
+                    }
+                    return;
+                }
+                if (changed)
+                {
+                    Console.Error.WriteLine(
+                        $"[AUDIO] type=0x16 codec=IMA-ADPCM header={audioPayloadDecoder.HeaderSize} " +
+                        $"decrypt={audioPayloadDecoder.Decrypts} output=PCMA/8000/1");
+                }
+            }
+            else
+            {
+                payload = full[16..];
+                if (needDecrypt)
+                {
+                    if (communicationVersion == 21)
+                        DecryptMediaPre2k(payload, payload.Length, 1);
+                    else
+                        DecryptAudioFrame(payload, payload.Length);
+                }
+            }
+
+            monitoring.AudioDecoded(payload.Length,
+                rawType == 0x16 ? "IMA_ADPCM_to_PCMA" : "G711_PCMA");
+
+            if (outputMode == OutputMode.Audio)
+            {
+                stdout?.Write(payload, 0, payload.Length);
+                stdout?.Flush();
+                return;
+            }
+
+            if (outputMode != OutputMode.Rtsp) return;
+
+            rtsp?.PushAudio(new FrameData
+            {
+                RawType = rawType,
+                FrameId = frameId,
+                FrameType = frameType,
+                FrameRate = frameRate,
+                Timestamp = timestamp,
+                Payload = payload
+            });
+        }
+
+        private bool TryExtractVideoPayload(
+            byte[] full,
+            VideoCodec codec,
+            bool needDecrypt,
+            out byte[] payload)
+        {
+            bool decoded = videoPayloadDecoder.TryDecode(
+                full, codec, needDecrypt, out payload, out bool selectionChanged);
+
+            if (decoded && selectionChanged)
+            {
+                Console.Error.WriteLine(
+                    $"[VIDEO] codec={codec} decrypt={videoPayloadDecoder.SelectedMode} " +
+                    $"header={videoPayloadDecoder.SelectedHeaderSize} score={videoPayloadDecoder.LastScore}");
+            }
+
+            return decoded;
         }
 
         private void DecryptAudioFrame(byte[] data, int length)
@@ -566,6 +679,81 @@ namespace V380Decoder.src
             }
         }
 
+        private sealed class FragmentAssembler
+        {
+            private const int MaxFrameBytes = 32 * 1024 * 1024;
+            private readonly string mediaName;
+            private readonly List<byte> bytes = new();
+            private bool active;
+            private byte type;
+            private ushort total;
+            private ushort next;
+
+            public FragmentAssembler(string mediaName)
+            {
+                this.mediaName = mediaName;
+            }
+
+            public bool TryAppend(
+                byte fragmentType,
+                ushort fragmentTotal,
+                ushort fragmentIndex,
+                byte[] data,
+                int length,
+                out byte[] frame)
+            {
+                frame = Array.Empty<byte>();
+
+                if (fragmentIndex == 0)
+                {
+                    Reset();
+                    active = true;
+                    type = fragmentType;
+                    total = fragmentTotal;
+                }
+                else if (!active ||
+                         fragmentType != type ||
+                         fragmentTotal != total ||
+                         fragmentIndex != next)
+                {
+                    Console.Error.WriteLine(
+                        $"[{mediaName}] fragment gap type=0x{fragmentType:X2} " +
+                        $"expected={next} got={fragmentIndex} total={fragmentTotal}");
+                    Reset();
+                    return false;
+                }
+
+                if (!active || fragmentIndex != next)
+                    return false;
+
+                if (bytes.Count + length > MaxFrameBytes)
+                {
+                    Console.Error.WriteLine($"[{mediaName}] frame exceeds {MaxFrameBytes} bytes");
+                    Reset();
+                    return false;
+                }
+
+                bytes.AddRange(data.AsSpan(0, length));
+
+                next = (ushort)(fragmentIndex + 1);
+                if (fragmentIndex != fragmentTotal - 1)
+                    return false;
+
+                frame = bytes.ToArray();
+                Reset();
+                return true;
+            }
+
+            private void Reset()
+            {
+                bytes.Clear();
+                active = false;
+                type = 0;
+                total = 0;
+                next = 0;
+            }
+        }
+
         void GenerateMediaKey(uint ticket)
         {
             WriteUInt32LE(aesKey, 0, ticket);
@@ -601,54 +789,41 @@ namespace V380Decoder.src
             return out_;
         }
 
-        bool SendData(NetworkStream s, byte[] d)
+        bool SendData(NetworkStream stream, byte[] data)
         {
-            try { s.Write(d, 0, d.Length); s.Flush(); return true; }
-            catch (Exception ex) { Console.Error.WriteLine($"[SEND] {ex.Message}"); return false; }
+            lock (streamSendLock)
+            {
+                try
+                {
+                    stream.Write(data, 0, data.Length);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    if (ReferenceEquals(stream, streamStream))
+                    {
+                        streamReady = false;
+                        needReconnect = true;
+                        try { stream.Close(); } catch { }
+                    }
+                    string channel = ReferenceEquals(stream, authStream) ? "AUTH" : "STREAM";
+                    uint command = data.Length >= 4 ? ReadUInt32LE(data, 0) : 0;
+                    Console.Error.WriteLine($"[SEND] {channel} cmd={command}: {ex.Message}");
+                    return false;
+                }
+            }
         }
 
-        byte[] ReceiveData(NetworkStream s, int max)
+        private void CloseStreamConnection()
         {
-            var buf = new byte[max];
-            int tot = 0;
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline && tot < max)
+            lock (streamSendLock)
             {
-                if (s.DataAvailable || tot > 0)
-                {
-                    int n = s.Read(buf, tot, max - tot);
-                    if (n <= 0) break;
-                    tot += n;
-                }
-                else Thread.Sleep(10);
+                streamReady = false;
+                try { streamStream?.Close(); } catch { }
+                try { streamClient?.Close(); } catch { }
+                streamStream = null;
+                streamClient = null;
             }
-            if (tot == 0) return null;
-            var r = new byte[tot];
-            Array.Copy(buf, r, tot);
-            return r;
-        }
-
-        int ReadExact(NetworkStream s, byte[] buf, int off, int cnt)
-        {
-            int tot = 0;
-            var deadline = DateTime.Now.AddSeconds(15);
-            while (tot < cnt)
-            {
-                if (DateTime.Now > deadline)
-                {
-                    needReconnect = true;
-                    return tot;
-                }
-                if (!s.DataAvailable)
-                {
-                    Thread.Sleep(10);
-                    continue;
-                }
-                int n = s.Read(buf, off + tot, cnt - tot);
-                if (n <= 0) break;
-                tot += n;
-            }
-            return tot;
         }
 
         void WriteUInt32LE(byte[] b, int o, uint v) { b[o] = (byte)v; b[o + 1] = (byte)(v >> 8); b[o + 2] = (byte)(v >> 16); b[o + 3] = (byte)(v >> 24); }
@@ -745,8 +920,11 @@ namespace V380Decoder.src
         public bool ImageFlip() => SendControl(V380Commands.IMAGE_FLIP);
         private bool SendControl(byte[] payload)
         {
-            if (streamStream == null) return false;
-            return SendData(streamStream, payload);
+            lock (streamSendLock)
+            {
+                if (!streamReady || streamStream == null) return false;
+                return SendData(streamStream, payload);
+            }
         }
 
         public string GetDeviceId()
@@ -790,7 +968,7 @@ namespace V380Decoder.src
                 }
             }
             authStream?.Close(); authClient?.Close();
-            streamStream?.Close(); streamClient?.Close();
+            CloseStreamConnection();
             snapshotManager?.Dispose();
         }
     }

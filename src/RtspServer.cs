@@ -10,6 +10,7 @@ namespace V380Decoder.src
         private readonly bool secure;
         private readonly string username;
         private readonly string password;
+        private readonly string cameraName;
         private TcpListener listener;
         private Thread acceptThread;
         private volatile bool running;
@@ -18,21 +19,33 @@ namespace V380Decoder.src
         private readonly ConcurrentDictionary<int, RtspSession> sessions = new();
         private int nextId;
 
-        // SPS/PPS from first keyframe – used for SDP fmtp line (H.264)
-        private byte[] cachedSps, cachedPps;
-        // VPS/SPS/PPS for H.265
-        private byte[] cacheVps, cacheH265Sps, cacheH265Pps;
-        // detected codec: false=H.264, true=H.265
-        private bool isH265 = false;
+        // Codec parameter sets used in SDP.
+        private byte[] cachedVps, cachedSps, cachedPps;
+        private VideoCodec cachedCodec = VideoCodec.H264;
+        private bool codecKnown;
         private readonly object sdpLock = new();
+        private readonly object compatibilityLock = new();
+        private H264CompatibilityStream compatibility;
+        private RtspServer compatibilitySdp;
+        private FrameData lastKeyframe;
+        private VideoStreamInfo videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
+        internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        public RtspServer(int port, bool secure, string username, string password)
+        public RtspServer(int port, bool secure, string username, string password, string cameraName = null)
         {
             this.port = port;
             this.username = username;
             this.password = password;
             this.secure = secure;
+            this.cameraName = CameraName.Validate(cameraName);
         }
+
+        public int SessionCount => sessions.Count;
+        public int PlayingSessionCount => sessions.Values.Count(s => s.IsPlaying);
+        public int CompatibilitySessionCount => sessions.Values.Count(s => s.IsPlaying && s.CompatibilityVideo);
+        public int VideoSubscriberCount => sessions.Values.Count(s => s.IsVideoSubscriber);
+        public int AudioSubscriberCount => sessions.Values.Count(s => s.IsAudioSubscriber);
+        public int UdpClientCount => sessions.Values.Count(s => s.IsUdpClient);
 
         public bool IsSecure => secure;
         public string Username => username;
@@ -60,8 +73,13 @@ namespace V380Decoder.src
                     int id = Interlocked.Increment(ref nextId);
                     var s = new RtspSession(id, tcp, this, secure);
                     sessions[id] = s;
+                    s.OnClose += () =>
+                    {
+                        sessions.TryRemove(id, out _);
+                        lock (compatibilityLock)
+                            if (!sessions.Values.Any(s => s.CompatibilityVideo)) StopCompatibility();
+                    };
                     s.Start();
-                    s.OnClose += () => sessions.TryRemove(id, out _);
                 }
                 catch { }
             }
@@ -70,16 +88,11 @@ namespace V380Decoder.src
         // Called from main receive loop for every complete video frame
         public void PushVideo(FrameData f)
         {
-            if (f.RawType == 0x28 || f.RawType == 0x29)
-            {
-                // H.265 frames: cache VPS/SPS/PPS from first keyframe
-                if (f.RawType == 0x28) CacheH265Params(f.Payload);
-            }
-            else
-            {
-                if (f.IsKeyframe) CacheSpsFromIdr(f.Payload);
-            }
-            foreach (var s in sessions.Values) s.PushVideo(f);
+            CacheParameterSets(f);
+            foreach (var s in sessions.Values)
+                if (!s.CompatibilityVideo || f.Codec == VideoCodec.H264) s.PushVideo(f);
+            lock (compatibilityLock)
+                if (f.Codec == VideoCodec.H265) compatibility?.Push(WithParameterSets(f));
         }
 
         // Called from main receive loop for every complete audio frame
@@ -88,156 +101,168 @@ namespace V380Decoder.src
             foreach (var s in sessions.Values) s.PushAudio(f);
         }
 
-        // ── H.264 SPS/PPS extraction ───────────────────────────────────
-        void CacheSpsFromIdr(byte[] data)
+        // ── codec parameter set extraction ──────────────────────
+        void CacheParameterSets(FrameData frame)
         {
             lock (sdpLock)
             {
-                if (cachedSps != null && cachedPps != null) return; // already cached
-                ParseNals(data, (nalType, nal) =>
+                if (!codecKnown || cachedCodec != frame.Codec)
                 {
-                    if (nalType == 7 && cachedSps == null) cachedSps = nal;
-                    if (nalType == 8 && cachedPps == null) cachedPps = nal;
+                    cachedCodec = frame.Codec;
+                    codecKnown = true;
+                    cachedVps = null;
+                    cachedSps = null;
+                    cachedPps = null;
+                    lastKeyframe = null;
+                    Console.Error.WriteLine($"[RTSP] video codec={cachedCodec}");
+                }
+
+                ParseNals(frame.Payload, frame.Codec, (nalType, nal) =>
+                {
+                    if (frame.Codec == VideoCodec.H264)
+                    {
+                        if (nalType == 7) cachedSps = nal;
+                        if (nalType == 8) cachedPps = nal;
+                        return;
+                    }
+
+                    if (nalType == 32) cachedVps = nal;
+                    if (nalType == 33) cachedSps = nal;
+                    if (nalType == 34) cachedPps = nal;
                 });
+                int width = videoInfo.Width, height = videoInfo.Height;
+                if (frame.Codec == VideoCodec.H265 && HevcSpsParser.TryGetDimensions(cachedSps, out int w, out int h))
+                { width = w; height = h; }
+                videoInfo = new(frame.Codec, width, height, frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
+                if (frame.IsKeyframe) lastKeyframe = frame;
             }
         }
 
-        // ── H.265 VPS/SPS/PPS extraction ────────────────────────────────
-        void CacheH265Params(byte[] data)
+        private FrameData WithParameterSets(FrameData frame)
         {
+            if (!frame.IsKeyframe) return frame;
             lock (sdpLock)
             {
-                if (cacheVps != null && cacheH265Sps != null && cacheH265Pps != null) return;
-                isH265 = true;
-                int i = 0, len = data.Length;
-                while (i < len)
+                using var payload = new MemoryStream();
+                foreach (var nal in new[] { cachedVps, cachedSps, cachedPps })
+                    if (nal != null) { payload.Write(new byte[] { 0, 0, 0, 1 }); payload.Write(nal); }
+                payload.Write(frame.Payload);
+                return new FrameData { Codec = frame.Codec, RawType = frame.RawType, FrameRate = frame.FrameRate, Payload = payload.ToArray() };
+            }
+        }
+
+        internal string Describe(bool compatible)
+        {
+            if (!compatible) return BuildSdp();
+            H264CompatibilityStream encoder;
+            RtspServer description;
+            lock (compatibilityLock)
+            {
+                VideoStreamInfo info;
+                lock (sdpLock) info = videoInfo;
+                if (!info.Known) throw new IOException("Camera video is not ready");
+                if (info.Codec == VideoCodec.H264) return BuildSdp();
+                if (compatibility == null || compatibility.Completion.IsCompleted)
                 {
-                    int sc = FindStartCode(data, i);
-                    if (sc < 0) break;
-                    int scLen = (sc + 3 < len && data[sc + 2] == 1) ? 3 : 4;
-                    int nalStart = sc + scLen;
-                    if (nalStart >= len) break;
-                    int next = FindStartCode(data, nalStart);
-                    int nalEnd = next < 0 ? len : next;
-                    if (nalStart + 1 >= nalEnd) { i = nalEnd; continue; }
-                    int nalType = (data[nalStart] >> 1) & 0x3F; // H.265 NAL type
-                    var nal = new byte[nalEnd - nalStart];
-                    Array.Copy(data, nalStart, nal, 0, nal.Length);
-                    if (nalType == 32 && cacheVps == null) cacheVps = nal;      // VPS
-                    else if (nalType == 33 && cacheH265Sps == null) cacheH265Sps = nal; // SPS
-                    else if (nalType == 34 && cacheH265Pps == null) cacheH265Pps = nal; // PPS
-                    i = nalEnd;
+                    StopCompatibility();
+                    compatibilitySdp = new RtspServer(0, false, "", "", cameraName);
+                    var cache = compatibilitySdp;
+                    compatibility = new H264CompatibilityStream(info, frame =>
+                    {
+                        if (!ReferenceEquals(compatibilitySdp, cache)) return;
+                        cache.CacheParameterSets(frame);
+                        foreach (var session in sessions.Values)
+                            if (session.CompatibilityVideo) session.PushVideo(frame);
+                    });
+                    FrameData key;
+                    lock (sdpLock) key = lastKeyframe;
+                    if (key != null) compatibility.Push(WithParameterSets(key));
                 }
+                encoder = compatibility;
+                description = compatibilitySdp;
             }
+            encoder.Ready.WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
+            return description.BuildSdp();
         }
 
-        public bool IsH265 => isH265;
-
-        // Walk H.264 Annex-B start codes, call cb(nalType, nalBytes) for each NAL
-        internal static void ParseNals(byte[] data, Action<int, byte[]> cb)
+        private void StopCompatibility()
         {
-            int i = 0, len = data.Length;
-            while (i < len)
-            {
-                // find start code
-                int sc = FindStartCode(data, i);
-                if (sc < 0) break;
-                int scLen = (sc + 3 < len && data[sc + 2] == 1) ? 3 : 4;
-                int nalStart = sc + scLen;
-                if (nalStart >= len) break;
-                // find next start code
-                int next = FindStartCode(data, nalStart);
-                int nalEnd = next < 0 ? len : next;
-                int nalType = data[nalStart] & 0x1F;
-                var nal = new byte[nalEnd - nalStart];
-                Array.Copy(data, nalStart, nal, 0, nal.Length);
-                cb(nalType, nal);
-                i = nalEnd;
-            }
+            compatibility?.Dispose();
+            compatibility = null;
+            compatibilitySdp = null;
         }
 
-        internal static void ParseNalsH265(byte[] data, Action<int, byte[]> cb)
+        // Walk Annex-B start codes, call cb(nalType, nalBytes) for each NAL.
+        internal static void ParseNals(
+            byte[] data,
+            VideoCodec codec,
+            Action<int, byte[]> callback)
         {
-            int i = 0, len = data.Length;
-            while (i < len)
-            {
-                int sc = FindStartCode(data, i);
-                if (sc < 0) break;
-                int scLen = (sc + 3 < len && data[sc + 2] == 1) ? 3 : 4;
-                int nalStart = sc + scLen;
-                if (nalStart >= len) break;
-                int next = FindStartCode(data, nalStart);
-                int nalEnd = next < 0 ? len : next;
-                if (nalStart + 1 >= nalEnd) { i = nalEnd; continue; }
-                int nalType = (data[nalStart] >> 1) & 0x3F; // H.265 NAL type
-                var nal = new byte[nalEnd - nalStart];
-                Array.Copy(data, nalStart, nal, 0, nal.Length);
-                cb(nalType, nal);
-                i = nalEnd;
-            }
-        }
-
-        static int FindStartCode(byte[] d, int from)
-        {
-            for (int i = from; i + 3 < d.Length; i++)
-            {
-                if (d[i] == 0 && d[i + 1] == 0)
-                {
-                    if (d[i + 2] == 1) return i;
-                    if (d[i + 2] == 0 && i + 3 < d.Length && d[i + 3] == 1) return i;
-                }
-            }
-            return -1;
+            AnnexB.Parse(data, codec, callback);
         }
 
         public string BuildSdp()
         {
+            string videoDescription;
             lock (sdpLock)
             {
-                if (isH265 && cacheVps != null && cacheH265Sps != null && cacheH265Pps != null)
+                if (!codecKnown)
                 {
-                    string vpsB64 = Convert.ToBase64String(cacheVps);
-                    string spsB64 = Convert.ToBase64String(cacheH265Sps);
-                    string ppsB64 = Convert.ToBase64String(cacheH265Pps);
-                    return
-                        "v=0\r\n" +
-                        "o=- 1 1 IN IP4 0.0.0.0\r\n" +
-                        "s=V380 Live\r\n" +
-                        "t=0 0\r\n" +
-                        "a=recvonly\r\n" +
-                        "m=video 0 RTP/AVP 96\r\n" +
-                        "a=rtpmap:96 H265/90000\r\n" +
-                        $"a=fmtp:96 packetization-mode=1;sprop-vps={vpsB64};sprop-sps={spsB64};sprop-pps={ppsB64}\r\n" +
-                        "a=control:trackID=0\r\n" +
-                        "m=audio 0 RTP/AVP 8\r\n" +
-                        "a=rtpmap:8 PCMA/8000/1\r\n" +
-                        "a=control:trackID=1\r\n";
+                    videoDescription =
+                        "m=video 0 RTP/AVP 96 97\r\n" +
+                        "a=rtpmap:96 H264/90000\r\n" +
+                        "a=rtpmap:97 H265/90000\r\n";
                 }
+                else if (cachedCodec == VideoCodec.H265)
+                {
+                    string fmtp = "";
+                    if (cachedVps != null && cachedSps != null && cachedPps != null)
+                    {
+                        fmtp =
+                            "a=fmtp:97 " +
+                            $"sprop-vps={Convert.ToBase64String(cachedVps)};" +
+                            $"sprop-sps={Convert.ToBase64String(cachedSps)};" +
+                            $"sprop-pps={Convert.ToBase64String(cachedPps)}\r\n";
+                    }
 
-                string fmtp = "";
-                if (cachedSps != null && cachedPps != null)
-                {
-                    string spsB64 = Convert.ToBase64String(cachedSps);
-                    string ppsB64 = Convert.ToBase64String(cachedPps);
-                    string pli = cachedSps.Length >= 4
-                        ? $"{cachedSps[1]:X2}{cachedSps[2]:X2}{cachedSps[3]:X2}"
-                        : "64001F";
-                    fmtp = $"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={spsB64},{ppsB64};profile-level-id={pli}\r\n";
+                    videoDescription =
+                        "m=video 0 RTP/AVP 97\r\n" +
+                        "a=rtpmap:97 H265/90000\r\n" +
+                        fmtp;
                 }
-                return
-                    "v=0\r\n" +
-                    "o=- 1 1 IN IP4 0.0.0.0\r\n" +
-                    "s=V380 Live\r\n" +
-                    "t=0 0\r\n" +
-                    "a=recvonly\r\n" +
-                    "m=video 0 RTP/AVP 96\r\n" +
-                    "a=rtpmap:96 H264/90000\r\n" +
-                    fmtp +
-                    "a=control:trackID=0\r\n" +
-                    "m=audio 0 RTP/AVP 8\r\n" +
-                    "a=rtpmap:8 PCMA/8000/1\r\n" +
-                    "a=control:trackID=1\r\n";
+                else
+                {
+                    string fmtp = "";
+                    if (cachedSps != null && cachedPps != null)
+                    {
+                        string profileLevelId = cachedSps.Length >= 4
+                            ? $"{cachedSps[1]:X2}{cachedSps[2]:X2}{cachedSps[3]:X2}"
+                            : "64001F";
+                        fmtp =
+                            "a=fmtp:96 packetization-mode=1;" +
+                            $"sprop-parameter-sets={Convert.ToBase64String(cachedSps)}," +
+                            $"{Convert.ToBase64String(cachedPps)};" +
+                            $"profile-level-id={profileLevelId}\r\n";
+                    }
+
+                    videoDescription =
+                        "m=video 0 RTP/AVP 96\r\n" +
+                        "a=rtpmap:96 H264/90000\r\n" +
+                        fmtp;
+                }
             }
+
+            return
+                "v=0\r\n" +
+                "o=- 1 1 IN IP4 0.0.0.0\r\n" +
+                $"s={cameraName}\r\n" +
+                "t=0 0\r\n" +
+                "a=recvonly\r\na=control:*\r\n" +
+                videoDescription +
+                "a=control:trackID=0\r\n" +
+                "m=audio 0 RTP/AVP 8\r\n" +
+                "a=rtpmap:8 PCMA/8000/1\r\n" +
+                "a=control:trackID=1\r\n";
         }
 
         public void Dispose()
@@ -245,6 +270,7 @@ namespace V380Decoder.src
             running = false;
             try { listener?.Stop(); } catch { }
             foreach (var s in sessions.Values) s.Close();
+            lock (compatibilityLock) StopCompatibility();
         }
     }
 }
