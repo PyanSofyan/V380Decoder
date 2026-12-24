@@ -248,6 +248,10 @@ http://192.168.1.3:8080/onvif/device_service
 - ✅ Media profiles
 - ✅ Device discovery
 
+## Camera monitoring
+
+The JSON `GET /api/metrics` endpoint (requires `--enable-api`) reports camera identity, connection and media health, upstream traffic, RTSP subscribers, errors and reconnects. Existing `GET /api/status` behavior is preserved. With `--secure`, the metrics endpoint uses the same Basic/Digest authentication as the REST API. Restrict access to management systems and use HTTPS for untrusted transport.
+
 ## Web UI & REST API
 
 Control your camera through a web interface or REST API.

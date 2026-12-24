@@ -33,6 +33,10 @@ namespace V380Decoder.src
         private uint videoRtpClock, audioRtpClock;
 
         public event Action OnClose;
+        internal bool IsPlaying => playing;
+        internal bool IsVideoSubscriber => playing && videoSetup;
+        internal bool IsAudioSubscriber => playing && audioSetup;
+        internal bool IsUdpClient => playing && (videoUdp != null || audioUdp != null);
 
         public RtspSession(int id, TcpClient tcp, RtspServer server, bool secure = false)
         {
