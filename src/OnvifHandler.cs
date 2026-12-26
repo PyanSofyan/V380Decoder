@@ -32,7 +32,7 @@ namespace V380Decoder.src
       else if (Contains(action, body, "GetHostname")) return RespGetHostname();
       else if (Contains(action, body, "GetCapabilities")) return RespGetCapabilities(ctx);
       else if (Contains(action, body, "GetProfiles")) return RespGetProfiles();
-      else if (Contains(action, body, "GetProfile")) return RespGetProfile();
+      else if (Contains(action, body, "GetProfile")) return RespGetProfile(RtspAudio.EncodingName(camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma));
       else if (Contains(action, body, "GetVideoSources")) return RespGetVideoSources();
       else if (Contains(action, body, "GetVideoSourceConfigurations")) return RespGetVideoSourceConfigurations();
       else if (Contains(action, body, "GetVideoSourceConfiguration")) return RespGetVideoSourceConfig();
@@ -43,8 +43,8 @@ namespace V380Decoder.src
       else if (Contains(action, body, "GetAudioSourceConfigurations")) return RespGetAudioSourceConfigurations();
       else if (Contains(action, body, "GetAudioSourceConfiguration")) return RespGetAudioSourceConfig();
       else if (Contains(action, body, "GetAudioEncoderConfigurationOptions")) return RespGetAudioEncoderConfigOptions();
-      else if (Contains(action, body, "GetAudioEncoderConfigurations")) return RespGetAudioEncoderConfigurations();
-      else if (Contains(action, body, "GetAudioEncoderConfiguration")) return RespGetAudioEncoderConfig();
+      else if (Contains(action, body, "GetAudioEncoderConfigurations")) return RespGetAudioEncoderConfigurations(RtspAudio.EncodingName(camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma));
+      else if (Contains(action, body, "GetAudioEncoderConfiguration")) return RespGetAudioEncoderConfig(RtspAudio.EncodingName(camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma));
       else if (Contains(action, body, "GetServiceCapabilities")) return RespServiceCapabilities(ctx);
       else if (Contains(action, body, "GetPresets")) return RespGetPresets();
       else if (Contains(action, body, "GetNodes")) return RespGetNodes();
@@ -373,7 +373,7 @@ namespace V380Decoder.src
               </trt:GetProfilesResponse>");
 
     // GetProfile (singular) — ODM calls this with a ProfileToken, expects Profile (not Profiles)
-    private static string RespGetProfile() => Envelope($@"
+    private static string RespGetProfile(string audioName) => Envelope($@"
               <trt:GetProfileResponse>
                 <trt:Profile token=""Profile_1"" fixed=""true"">
                   <tt:Name>V380 Live</tt:Name>
@@ -409,7 +409,7 @@ namespace V380Decoder.src
                     <tt:SourceToken>AudioSource_1</tt:SourceToken>
                   </tt:AudioSourceConfiguration>
                   <tt:AudioEncoderConfiguration token=""AudioEnc_1"">
-                    <tt:Name>PCMA</tt:Name>
+                    <tt:Name>{audioName}</tt:Name>
                     <tt:UseCount>1</tt:UseCount>
                     <tt:Encoding>G711</tt:Encoding>
                     <tt:Bitrate>64</tt:Bitrate>
@@ -744,10 +744,10 @@ namespace V380Decoder.src
                 </trt:Configurations>
               </trt:GetAudioSourceConfigurationsResponse>");
 
-    private static string RespGetAudioEncoderConfigurations() => Envelope(@"
+    private static string RespGetAudioEncoderConfigurations(string audioName) => Envelope($@"
               <trt:GetAudioEncoderConfigurationsResponse>
                 <trt:Configurations token=""AudioEnc_1"">
-                  <tt:Name>G711</tt:Name>
+                  <tt:Name>{audioName}</tt:Name>
                   <tt:UseCount>1</tt:UseCount>
                   <tt:Encoding>G711</tt:Encoding>
                   <tt:Bitrate>64</tt:Bitrate>
@@ -756,10 +756,10 @@ namespace V380Decoder.src
                 </trt:Configurations>
               </trt:GetAudioEncoderConfigurationsResponse>");
 
-    private static string RespGetAudioEncoderConfig() => Envelope(@"
+    private static string RespGetAudioEncoderConfig(string audioName) => Envelope($@"
               <trt:GetAudioEncoderConfigurationResponse>
                 <trt:Configuration token=""AudioEnc_1"">
-                  <tt:Name>G711</tt:Name>
+                  <tt:Name>{audioName}</tt:Name>
                   <tt:UseCount>1</tt:UseCount>
                   <tt:Encoding>G711</tt:Encoding>
                   <tt:Bitrate>64</tt:Bitrate>
@@ -866,10 +866,25 @@ namespace V380Decoder.src
             </s:Body>
             </s:Envelope>";
 
+    // First element inside the SOAP Body, e.g. "GetStreamUri" from <trt:GetStreamUri>.
+    static readonly Regex BodyOperationRegex = new(
+      @"<(?:[\w.-]+:)?Body\b[^>]*>\s*<(?:[\w.-]+:)?([A-Za-z0-9_]+)",
+      RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    static string Operation(string action, string body)
+    {
+      var m = BodyOperationRegex.Match(body ?? "");
+      if (m.Success) return m.Groups[1].Value;
+      return action ?? "";
+    }
+
+    // Match the requested ONVIF operation exactly. A substring search over the whole request
+    // misroutes requests: e.g. many NVRs declare xmlns:wstop="…", which contains "stop", so
+    // GetStreamUri was answered with a PTZ StopResponse. It also let any request that merely
+    // mentioned "GetCapabilities"/"GetScopes" skip WS-Security.
     static bool Contains(string action, string body, string keyword)
     {
-      bool match = action.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-       body.Contains(keyword, StringComparison.OrdinalIgnoreCase);
+      bool match = string.Equals(Operation(action, body), keyword, StringComparison.OrdinalIgnoreCase);
       if (match) LogUtils.debug($"[ONVIF] request: {keyword}");
       return match;
     }
