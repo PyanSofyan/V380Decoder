@@ -9,10 +9,75 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 - ✅ Web UI and REST API for camera control
 - ✅ Snapshot API
 - ✅ Cloud relay streaming support
+- ✅ H.265/HEVC streams (`0x28` keyframes and `0x29` inter frames)
+- ✅ Automatic media decryption layout detection for protocol versions 20/21
+
+## Media streaming compatibility
+
+The decoder includes an
+encrypted HEVC/cloud-stream decoder, automatic 16/20-byte header detection,
+and protocol 20/21 decryption selection. H.265 RTP payload type 97 matches
+its SDP description; legacy H.264 uses payload type 96.
+
+RTSP uses increasing video/audio clocks even when camera timestamps repeat
+or go backwards. Video uses the frame header rate when valid, otherwise
+12 fps. MJPEG decoding uses an ordered, bounded background queue so FFmpeg
+backpressure cannot block camera reception; after overflow it resumes at
+a keyframe.
+
+Run the decryption, SDP, RTP transport, and snapshot color regression tests:
+
+```bash
+dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
+```
+
+## Audio compatibility
+
+Legacy `0x1A` G.711 A-law (PCMA) audio is preserved. For `0x16` audio,
+the decoder accepts complete 256-byte mono IMA/DVI ADPCM blocks at 8 kHz,
+detects the 16/18/20-byte transport header before decryption, and converts
+each block to 505 samples for RTSP. FFmpeg is not needed for audio.
+
+The decoder requires two distinct, consecutive, unambiguous frames with the
+same layout; duplicate identities do not confirm a format. Invalid blocks,
+ambiguous plaintext/ciphertext, fragment discontinuities and reconnects
+reset detection. Unsupported data is muted, with a rate-limited diagnostic.
+Audio frames are limited to 256 KiB of media plus the transport header.
+Video-only output skips audio processing. RTSP sends audio only when its
+track has been set up by the client.
+
+Select the encoding once with `--audio-format pcma|pcmu|pcm|native`.
+The active output mode determines its representation; all normalized formats
+are 8 kHz mono.
+
+| Format | `--output audio` (raw stdout) | `--output rtsp` (SDP/RTP) |
+|---|---|---|
+| `pcma` (default) | G.711 A-law | PCMA, PT 8, 64 kbit/s |
+| `pcmu` | G.711 μ-law | PCMU, PT 0, 64 kbit/s |
+| `pcm` | Signed 16-bit little-endian PCM | L16 (signed 16-bit big-endian), PT 98, 128 kbit/s |
+| `native` | Decrypted PCMA for 0x1A or validated raw 256-byte IMA blocks for 0x16 | Not supported |
+
+For example, pipe PCM to `ffplay -f s16le -ar 8000 -ac 1 -i pipe:0`.
+Native output has no container header or codec signaling; inspect the
+startup audio diagnostic and use a decoder appropriate to the format.
+If the camera changes codec, native output refuses to mix codecs in
+the same stdout stream. The default PCMA normalizes both codecs; callers
+that previously consumed raw 0x16 data can explicitly select native.
+ONVIF Media1 announces PCMA and PCMU as G711; SDP distinguishes them.
+PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
+with PCM RTSP is rejected. Legacy PCMA audio passes through in PCMA mode
+and is converted for PCMU or PCM. Native IMA WAV blocks are not RTP DVI4 packets.
+
+RTP timestamps advance by the number of transmitted samples, not unreliable
+camera timestamps. Dropped audio is not reconstructed; synchronization
+after loss or reconnection still requires validation on physical equipment.
+
 
 ## Tested Cameras
 
-**Note:** I've only tested with 2 V380 cameras running device version 31 with H264 stream.
+H.264 device-version-31 cameras and encrypted H.265 device-version-32
+cloud streams are supported. V380 is a protocol family rather than one fixed
+camera format, so logs from additional models are welcome.
 
 **Camera 1:**
 - Software: `AppEV2W_VA3_V2.5.9.5_20231211`
@@ -25,7 +90,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 ## Requirements
 
 - .NET 10 SDK (for building from source)
-- FFmpeg (optional, for snapshot or piping video/audio output)
+- FFmpeg (required for H.265 snapshots/MJPEG; optional for H.264-only use)
 
 ## Command Line Arguments
 
@@ -38,6 +103,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
+| `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
 | `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
@@ -58,7 +124,11 @@ Download Latest [Release](https://github.com/PyanSofyan/V380decoder/releases/lat
 ```
 ### Video Output (pipe to FFplay)
 ```bash
+# H.264 camera
 ./V380Decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --output video | ffplay -f h264 -i pipe:0
+
+# H.265 camera
+./V380Decoder --id 12345678 --username admin --password password --source cloud --output video | ffplay -f hevc -i pipe:0
 ```
 
 ### Audio Output (pipe to FFplay)
@@ -90,6 +160,18 @@ Streaming via relay server (relay IP automatically detected):
 ```bash
 ./V380Decoder --id 12345678 --username admin --password password --source cloud
 ```
+
+For newer encrypted cameras, startup logs should report the detected codec and
+decryption layout, for example:
+
+```text
+[VIDEO] codec=H265 decrypt=FullBlocks header=16
+[RTSP] video codec=H265
+```
+
+If the media protocol version is absent from a relay response, the decoder
+validates Annex-B NAL units and automatically chooses between the version-20
+selective `64/80` AES layout and version-21 full-block AES.
 
 ## ONVIF Support
 
@@ -152,7 +234,6 @@ curl -X POST http://192.168.1.3:8080/api/light/on
 curl -X POST http://192.168.1.3:8080/api/light/off
 curl -X POST http://192.168.1.3:8080/api/light/auto
 ```
-
 **Siren:**
 ```bash
 curl -X POST "http://192.168.1.3:8080/api/siren/on?seconds=10"   # sound for 10 s (default 5, max 300)
@@ -164,6 +245,7 @@ Both endpoints return HTTP 503 when the command could not be sent (no active str
 
 > Tested only on firmware (device version) 32, model `HsXMQQFC`, over the cloud relay. LAN mode and
 > device-version 31 cameras are not verified; opcode `0xb9` may not exist on other models.
+
 
 **Image Mode:**
 ```bash
@@ -254,6 +336,9 @@ Build and run:
 docker build -t v380decoder .
 docker run -d --restart unless-stopped --network host v380decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-onvif --enable-api
 ```
+
+The Docker image includes FFmpeg, so H.265 snapshots and MJPEG work without an
+additional package installation.
 
 ## Acknowledgements
 
