@@ -140,15 +140,18 @@ public class MediaReadTests
             fragment[1] = 0x5B;
             fragment[3] = 1;
             fragment[7] = 4;
+            // Retain the stream before half-closing the socket; TcpClient.GetStream()
+            // may reject the socket after Shutdown even though reading EOF is valid.
+            var firstMedia = first.GetStream();
             if (bytesBeforeEof > 0)
-                await first.GetStream().WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
+                await firstMedia.WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
             first.Client.Shutdown(SocketShutdown.Send);
 
             // #21 moves reconnection to RunConnectionLoop, where a fresh auth
             // ticket is obtained. ReceiveFrames must close and return promptly.
             await receive.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(client.PtzRight());
-            Assert.Equal(0, await first.GetStream().ReadAsync(new byte[1], ct));
+            Assert.Equal(0, await firstMedia.ReadAsync(new byte[1], ct));
         }
         finally
         {

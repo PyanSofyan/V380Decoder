@@ -52,10 +52,13 @@ public class ReconnectTests
             fragment[3] = 1;
             fragment[7] = 4;
             var elapsed = Stopwatch.StartNew();
+            // Retain the stream before half-closing the socket; TcpClient.GetStream()
+            // may reject the socket after Shutdown even though reading EOF is valid.
+            var firstMedia = first.GetStream();
             if (bytesBeforeEof > 0)
-                await first.GetStream().WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
+                await firstMedia.WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
             first.Client.Shutdown(SocketShutdown.Send);
-            Assert.Equal(0, await first.GetStream().ReadAsync(new byte[1], ct));
+            Assert.Equal(0, await firstMedia.ReadAsync(new byte[1], ct));
             Assert.False(client.PtzRight()); // no stale control socket during backoff
 
             // The very next connection must be cmd 1167, not cmd 301 using ticket 100.
