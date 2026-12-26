@@ -386,7 +386,7 @@ namespace V380Decoder.src
                     }
 
                     // 12-byte fragment header
-                    if (ReadExact(streamStream, header12, 0, 12) < 12) continue;
+                    if (!ReadExact(streamStream, header12, 0, 12, ct)) continue;
 
                     if (header12[0] != 0x7F)
                     {
@@ -406,7 +406,7 @@ namespace V380Decoder.src
                     }
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
-                    if (ReadExact(streamStream, payloadBuf, 0, payLen) < payLen) continue;
+                    if (!ReadExact(streamStream, payloadBuf, 0, payLen, ct)) continue;
 
                     // Count complete, valid transport fragments regardless of the
                     // output mode, including audio and unknown media types.
@@ -763,27 +763,15 @@ namespace V380Decoder.src
             }
         }
 
-        int ReadExact(NetworkStream s, byte[] buf, int off, int cnt)
+        bool ReadExact(NetworkStream s, byte[] buf, int off, int cnt, CancellationToken ct)
         {
-            int tot = 0;
-            var deadline = DateTime.Now.AddSeconds(15);
-            while (tot < cnt)
-            {
-                if (DateTime.Now > deadline)
-                {
-                    needReconnect = true;
-                    return tot;
-                }
-                if (!s.DataAvailable)
-                {
-                    Thread.Sleep(10);
-                    continue;
-                }
-                int n = s.Read(buf, off + tot, cnt - tot);
-                if (n <= 0) break;
-                tot += n;
-            }
-            return tot;
+            ct.ThrowIfCancellationRequested();
+            if (s != null && CameraStreamProtocol.TryReadMediaExactly(s, buf, off, cnt, ct))
+                return true;
+
+            // The stream is no longer usable, even if some bytes were received.
+            needReconnect = true;
+            return false;
         }
 
         void WriteUInt32LE(byte[] b, int o, uint v) { b[o] = (byte)v; b[o + 1] = (byte)(v >> 8); b[o + 2] = (byte)(v >> 16); b[o + 3] = (byte)(v >> 24); }

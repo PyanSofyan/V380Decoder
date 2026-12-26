@@ -244,8 +244,7 @@ public class CameraStreamProtocolTests
         finally
         {
             receiveCancellation.Cancel();
-            // Unblock the existing synchronous media reader; its redesign is #20/#30.
-            try { await media.WriteAsync(Fragment(0x5B), ct); } catch { }
+            // Cancellation must interrupt an idle media read without another packet.
             await receive.WaitAsync(TimeSpan.FromSeconds(5));
         }
     }

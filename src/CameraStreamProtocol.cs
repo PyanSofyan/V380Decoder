@@ -11,6 +11,7 @@ namespace V380Decoder.src
         internal const int StreamReplyMinimum = 8;
         internal const int ReplyTimeoutMilliseconds = 5000;
         internal const int StreamReplyIdleMilliseconds = 300;
+        internal const int MediaReadTimeoutMilliseconds = 15000;
 
         // Only this combination was verified against a real camera in #24.
         // Leave the wire protocol on all other versions unchanged.
@@ -66,6 +67,42 @@ namespace V380Decoder.src
             }
 
             return total < minimum ? null : buffer[..total];
+        }
+
+        // Read a complete media block without DataAvailable polling (PR #20).
+        // One deadline covers the entire block, not each individual TCP read;
+        // the caller must discard a partial header/payload and reconnect.
+        internal static bool TryReadMediaExactly(NetworkStream stream, byte[] buffer,
+            int offset, int count, CancellationToken cancellationToken,
+            int timeoutMilliseconds = MediaReadTimeoutMilliseconds)
+        {
+            if (timeoutMilliseconds <= 0)
+                throw new ArgumentOutOfRangeException(nameof(timeoutMilliseconds));
+            cancellationToken.ThrowIfCancellationRequested();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(timeoutMilliseconds);
+            try
+            {
+                stream.ReadExactlyAsync(buffer.AsMemory(offset, count), deadline.Token)
+                    .AsTask().GetAwaiter().GetResult();
+                cancellationToken.ThrowIfCancellationRequested();
+                return true;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return false;
+            }
+            catch (IOException) // EOF, reset, or another I/O failure
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return false;
+            }
+            catch (ObjectDisposedException) // stream was closed while receiving
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return false;
+            }
         }
     }
 
