@@ -31,6 +31,30 @@ Run the decryption, SDP, RTP transport, and snapshot color regression tests:
 dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
 ```
 
+## Camera reconnection
+
+Some cameras return a short stream-login (401) reply instead of all 412
+bytes (see #14). After at least eight bytes have arrived, the decoder
+allows a 300 ms idle interval for additional TCP fragments, within a
+five-second overall deadline. Full replies return immediately; fixed
+authentication replies still require all 256 bytes. Negative stream-login
+results are rejected, and the response length is logged without exposing
+credentials or tickets. A failed or cancelled login closes the socket;
+start and control commands are permitted only after successful login
+and stream start, respectively.
+
+When a media connection fails, the decoder closes the old session and
+obtains a fresh authentication ticket. Unproductive attempts retry after
+2, 4, 8, 16 and up to 30 seconds; after 100 valid frames for the requested
+output mode the next retry waits one second. Connection, reply, media read
+and backoff waits observe cancellation. Reauthentication uses the same
+relay in cloud mode; changing a failing relay is a separate concern (#22).
+
+For device version 31 with media protocol 20, the decoder also sends the
+required stream request and periodic flow-control acknowledgements (#24).
+Other versions retain their existing wire sequence. Camera compatibility
+still depends on the firmware; additional physical-camera testing is welcome.
+
 ## Audio compatibility
 
 Legacy `0x1A` G.711 A-law (PCMA) audio is preserved. For `0x16` audio,
