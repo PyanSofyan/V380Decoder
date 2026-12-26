@@ -24,13 +24,19 @@ namespace V380Decoder.src
         private bool codecKnown;
         private readonly object sdpLock = new();
 
-        public RtspServer(int port, bool secure, string username, string password)
+        public RtspAudioCodec AudioCodec { get; }
+
+        public RtspServer(int port, bool secure, string username, string password, RtspAudioCodec audioCodec = RtspAudioCodec.Pcma)
         {
             this.port = port;
             this.username = username;
             this.password = password;
             this.secure = secure;
+            _ = RtspAudio.PayloadType(audioCodec);
+            AudioCodec = audioCodec;
         }
+
+        internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
 
         public bool IsSecure => secure;
         public string Username => username;
@@ -38,13 +44,12 @@ namespace V380Decoder.src
 
         public void Start()
         {
-            string basicAuth = secure ? $"{username}:{password}@" : string.Empty;
             listener = new TcpListener(IPAddress.Any, port);
             listener.Start(10);
             running = true;
             acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "rtsp-accept" };
             acceptThread.Start();
-            Console.Error.WriteLine($"[RTSP] rtsp://{basicAuth}{NetworkHelper.GetLocalIPAddress()}:{port}/live");
+            Console.Error.WriteLine($"[RTSP] rtsp://{NetworkHelper.GetLocalIPAddress()}:{port}/live");
         }
 
         void AcceptLoop()
@@ -177,8 +182,8 @@ namespace V380Decoder.src
                 "a=recvonly\r\n" +
                 videoDescription +
                 "a=control:trackID=0\r\n" +
-                "m=audio 0 RTP/AVP 8\r\n" +
-                "a=rtpmap:8 PCMA/8000/1\r\n" +
+                $"m=audio 0 RTP/AVP {RtspAudio.PayloadType(AudioCodec)}\r\n" +
+                $"a=rtpmap:{RtspAudio.PayloadType(AudioCodec)} {RtspAudio.EncodingName(AudioCodec)}/8000/1\r\n" +
                 "a=control:trackID=1\r\n";
         }
 

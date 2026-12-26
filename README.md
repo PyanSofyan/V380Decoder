@@ -31,6 +31,48 @@ Run the decryption, SDP, RTP transport, and snapshot color regression tests:
 dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
 ```
 
+## Audio compatibility
+
+Legacy `0x1A` G.711 A-law (PCMA) audio is preserved. For `0x16` audio,
+the decoder accepts complete 256-byte mono IMA/DVI ADPCM blocks at 8 kHz,
+detects the 16/18/20-byte transport header before decryption, and converts
+each block to 505 samples for RTSP. FFmpeg is not needed for audio.
+
+The decoder requires two distinct, consecutive, unambiguous frames with the
+same layout; duplicate identities do not confirm a format. Invalid blocks,
+ambiguous plaintext/ciphertext, fragment discontinuities and reconnects
+reset detection. Unsupported data is muted, with a rate-limited diagnostic.
+Audio frames are limited to 256 KiB of media plus the transport header.
+Video-only output skips audio processing. RTSP sends audio only when its
+track has been set up by the client.
+
+Select the encoding once with `--audio-format pcma|pcmu|pcm|native`.
+The active output mode determines its representation; all normalized formats
+are 8 kHz mono.
+
+| Format | `--output audio` (raw stdout) | `--output rtsp` (SDP/RTP) |
+|---|---|---|
+| `pcma` (default) | G.711 A-law | PCMA, PT 8, 64 kbit/s |
+| `pcmu` | G.711 μ-law | PCMU, PT 0, 64 kbit/s |
+| `pcm` | Signed 16-bit little-endian PCM | L16 (signed 16-bit big-endian), PT 98, 128 kbit/s |
+| `native` | Decrypted PCMA for 0x1A or validated raw 256-byte IMA blocks for 0x16 | Not supported |
+
+For example, pipe PCM to `ffplay -f s16le -ar 8000 -ac 1 -i pipe:0`.
+Native output has no container header or codec signaling; inspect the
+startup audio diagnostic and use a decoder appropriate to the format.
+If the camera changes codec, native output refuses to mix codecs in
+the same stdout stream. The default PCMA normalizes both codecs; callers
+that previously consumed raw 0x16 data can explicitly select native.
+ONVIF Media1 announces PCMA and PCMU as G711; SDP distinguishes them.
+PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
+with PCM RTSP is rejected. Legacy PCMA audio passes through in PCMA mode
+and is converted for PCMU or PCM. Native IMA WAV blocks are not RTP DVI4 packets.
+
+RTP timestamps advance by the number of transmitted samples, not unreliable
+camera timestamps. Dropped audio is not reconstructed; synchronization
+after loss or reconnection still requires validation on physical equipment.
+
+
 ## Tested Cameras
 
 H.264 device-version-31 cameras and encrypted H.265 device-version-32
@@ -61,6 +103,7 @@ camera format, so logs from additional models are welcome.
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
+| `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
 | `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
