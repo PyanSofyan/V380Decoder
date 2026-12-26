@@ -26,7 +26,21 @@ if (args.Length > 0)
     string ip = ArgParser.GetArg(args, "--ip", "");
     string source = ArgParser.GetArg(args, "--source", "lan");
     string output = ArgParser.GetArg(args, "--output", "rtsp");
+    AudioOutputFormat audioFormat;
+    RtspAudioCodec rtspAudioCodec;
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
+    try
+    {
+        audioFormat = AudioOutput.Parse(ArgParser.GetArg(args, "--audio-format", "pcma"));
+        rtspAudioCodec = output is "audio" or "video" ? RtspAudioCodec.Pcma : RtspAudio.FromOutputFormat(audioFormat);
+        RtspAudio.ValidateOnvif(rtspAudioCodec, enableOnvif && output != "audio" && output != "video");
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 1;
+        return;
+    }
     bool enableApi = ArgParser.GetArg(args, "--enable-api", false);
     bool enableMjpeg = ArgParser.GetArg(args, "--enable-mjpeg", false);
     int rtspPort = ArgParser.GetArg(args, "--rtsp-port", 8554);
@@ -89,7 +103,9 @@ if (args.Length > 0)
         password,
         sourceStream,
         outputMode,
-        enableMjpeg
+        enableMjpeg,
+        audioFormat,
+        rtspAudioCodec
     );
 
     RtspServer rtsp = null;
@@ -100,7 +116,8 @@ if (args.Length > 0)
             rtspPort,
             secure,
             username,
-            password);
+            password,
+            rtspAudioCodec);
         rtsp.Start();
 
         webServer = new(
@@ -195,6 +212,10 @@ OUTPUT OPTIONS:
                          video - Raw H.264 video to stdout (pipe to ffplay)
                          audio - Raw G.711 audio to stdout (pipe to ffplay)
                          rtsp  - RTSP stream server (default)
+
+  --audio-format <type>  Audio format: pcma (default), pcmu, pcm (16-bit PCM),
+                         or native (raw decrypted audio; --output audio only).
+                         PCM RTSP uses L16 and requires ONVIF disabled.
 
   --rtsp-port <number>   RTSP server port when output=rtsp (default: 8554)
                          Example: --rtsp-port 8554
