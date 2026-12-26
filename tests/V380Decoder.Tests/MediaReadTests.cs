@@ -120,7 +120,7 @@ public class MediaReadTests
     [InlineData(0)]
     [InlineData(5)]
     [InlineData(14)]
-    public async Task EofDuringMediaTriggersReconnectAndDiscardsIncompleteFragment(int bytesBeforeEof)
+    public async Task EofDuringMediaReturnsAndClosesIncompleteSession(int bytesBeforeEof)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -140,23 +140,18 @@ public class MediaReadTests
             fragment[1] = 0x5B;
             fragment[3] = 1;
             fragment[7] = 4;
+            // Retain the stream before half-closing the socket; TcpClient.GetStream()
+            // may reject the socket after Shutdown even though reading EOF is valid.
+            var firstMedia = first.GetStream();
             if (bytesBeforeEof > 0)
-                await first.GetStream().WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
+                await firstMedia.WriteAsync(fragment.AsMemory(0, bytesBeforeEof), ct);
             first.Client.Shutdown(SocketShutdown.Send);
 
-            using var reconnect = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            reconnect.CancelAfter(TimeSpan.FromSeconds(4)); // not the old 15 s timeout
-            using var second = await listener.AcceptTcpClientAsync(reconnect.Token);
-            var media = second.GetStream();
-            Assert.Equal(301u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 256, ct)));
-            await media.WriteAsync(LoginResponse(), ct);
-            Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 256, ct)));
-            Assert.True(client.PtzRight());
-            Assert.Equal(V380Commands.PTZ_RIGHT, await ReadBytes(media, 16, ct));
-
-            // No data is sent on the new media socket: cancellation alone must stop it.
-            deadline.Cancel();
+            // #21 moves reconnection to RunConnectionLoop, where a fresh auth
+            // ticket is obtained. ReceiveFrames must close and return promptly.
             await receive.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(client.PtzRight());
+            Assert.Equal(0, await firstMedia.ReadAsync(new byte[1], ct));
         }
         finally
         {

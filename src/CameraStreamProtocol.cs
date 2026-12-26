@@ -38,11 +38,13 @@ namespace V380Decoder.src
         // has arrived may an idle interval terminate a short response.
         internal static byte[] ReadReply(NetworkStream stream, int minimum, int maximum,
             int timeoutMilliseconds = ReplyTimeoutMilliseconds,
-            int idleMilliseconds = StreamReplyIdleMilliseconds)
+            int idleMilliseconds = StreamReplyIdleMilliseconds,
+            CancellationToken cancellationToken = default)
         {
             if (minimum <= 0 || maximum < minimum || timeoutMilliseconds <= 0 || idleMilliseconds <= 0)
                 throw new ArgumentOutOfRangeException(nameof(minimum));
 
+            cancellationToken.ThrowIfCancellationRequested();
             var buffer = new byte[maximum];
             int total = 0;
             var elapsed = Stopwatch.StartNew();
@@ -52,21 +54,45 @@ namespace V380Decoder.src
                 if (remaining <= 0) break;
                 int wait = (int)Math.Min(remaining, total >= minimum ? idleMilliseconds : remaining);
 
-                using var deadline = new CancellationTokenSource(wait);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                deadline.CancelAfter(wait);
                 try
                 {
                     int read = stream.ReadAsync(buffer.AsMemory(total, maximum - total), deadline.Token)
                         .AsTask().GetAwaiter().GetResult();
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (read == 0) return null; // peer closed; no usable connection
                     total += read;
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     break;
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             return total < minimum ? null : buffer[..total];
+        }
+
+        // Bound each connection attempt and allow shutdown during TCP connect.
+        internal static bool TryConnect(TcpClient client, string host, int port,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(ReplyTimeoutMilliseconds);
+            try
+            {
+                client.ConnectAsync(host, port, deadline.Token).AsTask().GetAwaiter().GetResult();
+                cancellationToken.ThrowIfCancellationRequested();
+                return true;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return false;
+            }
         }
 
         // Read a complete media block without DataAvailable polling (PR #20).
