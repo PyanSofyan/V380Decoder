@@ -9,6 +9,9 @@ namespace V380Decoder.src
         public SnapshotManager snapshotManager { get; private set; }
         private TcpClient authClient, streamClient;
         private NetworkStream authStream, streamStream;
+        private readonly object streamSendLock = new();
+        private bool streamReady;
+        private StreamFlowControl flowControl;
         private readonly string ip;
         private readonly int port;
         private readonly uint deviceId;
@@ -21,7 +24,7 @@ namespace V380Decoder.src
         private int frameWidth = 1280;
         private int frameheight = 720;
         private byte[] aesKey = new byte[16];
-        private bool needReconnect = false;
+        private volatile bool needReconnect = false;
         private DeviceInfo deviceInfo;
         private readonly VideoPayloadDecoder videoPayloadDecoder;
         private readonly AudioPayloadDecoder audioPayloadDecoder;
@@ -63,7 +66,7 @@ namespace V380Decoder.src
                     if (!StreamLogin())
                     {
                         Console.Error.WriteLine("[STREAM] Retrying...");
-                        streamStream?.Close(); streamClient?.Close();
+                        CloseStream();
                         continue;
                     }
 
@@ -89,7 +92,7 @@ namespace V380Decoder.src
                 finally
                 {
                     Console.Error.WriteLine("[STREAM] Closing connection...");
-                    streamStream?.Close(); streamClient?.Close();
+                    CloseStream();
                 }
             }
         }
@@ -139,7 +142,8 @@ namespace V380Decoder.src
                     return 0;
                 }
 
-                var resp = ReceiveData(authStream, 256);
+                var resp = CameraStreamProtocol.ReadReply(authStream,
+                    CameraStreamProtocol.AuthReplySize, CameraStreamProtocol.AuthReplySize);
                 if (resp == null || resp.Length < 256)
                 {
                     Console.Error.WriteLine("[AUTH] failed receive response. retrying...");
@@ -214,12 +218,14 @@ namespace V380Decoder.src
 
         public bool StreamLogin()
         {
+            CloseStream();
             communicationVersion = 0;
             streamClient = new TcpClient
             {
                 NoDelay = true,
                 ReceiveBufferSize = 0x20000,
-                SendBufferSize = 0x10000
+                SendBufferSize = 0x10000,
+                SendTimeout = CameraStreamProtocol.ReplyTimeoutMilliseconds
             };
             var r = streamClient.BeginConnect(ip, port, null, null);
             if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
@@ -229,7 +235,8 @@ namespace V380Decoder.src
             }
             ;
             streamClient.EndConnect(r);
-            streamStream = streamClient.GetStream();
+            lock (streamSendLock)
+                streamStream = streamClient.GetStream();
 
             var cmd301 = new byte[256];
             WriteUInt32LE(cmd301, 0, 301);
@@ -262,7 +269,8 @@ namespace V380Decoder.src
                 return false;
             }
 
-            var resp401 = ReceiveData(streamStream, 412);
+            var resp401 = CameraStreamProtocol.ReadReply(streamStream,
+                CameraStreamProtocol.StreamReplyMinimum, CameraStreamProtocol.StreamReplyMaximum);
 
             if (resp401 == null || resp401.Length < 8)
             {
@@ -333,17 +341,18 @@ namespace V380Decoder.src
         public bool StartStream()
         {
             Console.Error.WriteLine($"[STREAM] starting stream...");
-            var cmd303 = new byte[256];
-            WriteUInt32LE(cmd303, 0, 303);
-            WriteUInt16LE(cmd303, 4, 0x3001);
-            if (!SendData(streamStream, cmd303)) return false;
-
-            // Some firmwares (seen on device version 31) send no media until this 16-byte
-            // request follows 303. The V380 Pro app always sends it: cmd 0x2101, 0x1000 at offset 8.
-            var cmd2101 = new byte[16];
-            WriteUInt32LE(cmd2101, 0, 0x2101);
-            WriteUInt32LE(cmd2101, 8, 0x1000);
-            return SendData(streamStream, cmd2101);
+            lock (streamSendLock)
+            {
+                streamReady = false;
+                flowControl = null;
+                bool extended = CameraStreamProtocol.RequiresFlowControl(deviceVersion, communicationVersion);
+                if (!CameraStreamProtocol.Start(payload => SendData(streamStream, payload), extended))
+                    return false;
+                flowControl = extended ? new StreamFlowControl() : null;
+                streamReady = true;
+                needReconnect = false;
+                return true;
+            }
         }
 
         public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct)
@@ -351,10 +360,6 @@ namespace V380Decoder.src
             bool needDecrypt = deviceVersion > 30;
             var videoAssembler = new FragmentAssembler("VIDEO");
             var audioAssembler = new FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, audioPayloadDecoder.Reset);
-
-            // Flow-control ACK state (see the ACK below)
-            uint fragCount = 0;
-            var ackTimer = System.Diagnostics.Stopwatch.StartNew();
 
             var header12 = new byte[12];
             var payloadBuf = new byte[65536];
@@ -373,14 +378,11 @@ namespace V380Decoder.src
                     if (needReconnect)
                     {
                         Console.Error.WriteLine($"[STREAM] lost, reconnecting... ");
-                        try { streamStream?.Close(); streamClient?.Close(); } catch { }
                         if (!StreamLogin()) break;
                         if (!StartStream()) break;
                         videoAssembler.Discard();
                         audioAssembler.Discard();
                         needReconnect = false;
-                        fragCount = 0;
-                        ackTimer.Restart();
                     }
 
                     // 12-byte fragment header
@@ -406,18 +408,13 @@ namespace V380Decoder.src
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
                     if (ReadExact(streamStream, payloadBuf, 0, payLen) < payLen) continue;
 
-                    // Flow-control ACK (cmd 0x138D), as sent by the V380 Pro app: every 30 media
-                    // fragments, with the running fragment count and the ms since the previous ACK.
-                    // Without it some firmwares stop sending after the first burst.
-                    fragCount++;
-                    if (fragCount % 30 == 0)
+                    // Count complete, valid transport fragments regardless of the
+                    // output mode, including audio and unknown media types.
+                    var currentFlowControl = flowControl;
+                    if (currentFlowControl != null && !currentFlowControl.FragmentReceived(SendControl))
                     {
-                        var ack = new byte[16];
-                        WriteUInt32LE(ack, 0, 0x138D);
-                        WriteUInt16LE(ack, 4, (ushort)fragCount);
-                        WriteUInt16LE(ack, 6, (ushort)Math.Min(ackTimer.ElapsedMilliseconds, 65535));
-                        ackTimer.Restart();
-                        SendData(streamStream, ack);
+                        needReconnect = true;
+                        continue;
                     }
 
                     if (type == 0x5B)
@@ -753,32 +750,17 @@ namespace V380Decoder.src
             catch (Exception ex) { Console.Error.WriteLine($"[SEND] {ex.Message}"); return false; }
         }
 
-        byte[] ReceiveData(NetworkStream s, int max)
+        private void CloseStream()
         {
-            var buf = new byte[max];
-            int tot = 0;
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline && tot < max)
+            lock (streamSendLock)
             {
-                if (s.DataAvailable)
-                {
-                    int n = s.Read(buf, tot, max - tot);
-                    if (n <= 0) break;
-                    tot += n;
-                }
-                else if (tot > 0)
-                {
-                    // The reply can be shorter than max (e.g. the 32-byte 401 on device version 31).
-                    // Don't block in Read() waiting for bytes the camera won't send until we reply.
-                    Thread.Sleep(30);
-                    if (!s.DataAvailable) break;
-                }
-                else Thread.Sleep(10);
+                streamReady = false;
+                flowControl = null;
+                streamStream?.Close();
+                streamClient?.Close();
+                streamStream = null;
+                streamClient = null;
             }
-            if (tot == 0) return null;
-            var r = new byte[tot];
-            Array.Copy(buf, r, tot);
-            return r;
         }
 
         int ReadExact(NetworkStream s, byte[] buf, int off, int cnt)
@@ -898,8 +880,11 @@ namespace V380Decoder.src
         public bool ImageFlip() => SendControl(V380Commands.IMAGE_FLIP);
         private bool SendControl(byte[] payload)
         {
-            if (streamStream == null) return false;
-            return SendData(streamStream, payload);
+            lock (streamSendLock)
+            {
+                if (!streamReady || streamStream == null) return false;
+                return SendData(streamStream, payload);
+            }
         }
 
         public string GetDeviceId()
@@ -943,7 +928,7 @@ namespace V380Decoder.src
                 }
             }
             authStream?.Close(); authClient?.Close();
-            streamStream?.Close(); streamClient?.Close();
+            CloseStream();
             snapshotManager?.Dispose();
         }
     }
