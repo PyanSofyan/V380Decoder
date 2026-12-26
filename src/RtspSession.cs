@@ -13,6 +13,7 @@ namespace V380Decoder.src
         private bool authenticated;
         private Thread readThread;
         private volatile bool playing;
+        private volatile bool audioSetup, videoSetup;
         private volatile bool alive = true;
 
         // interleaved channels negotiated in SETUP
@@ -23,10 +24,8 @@ namespace V380Decoder.src
         private uint videoSsrc = (uint)new Random().Next();
         private uint audioSsrc = (uint)new Random().Next();
 
-        // Monotonically increasing synthetic RTP timestamps
-        private uint _videoRtsClock = 0;
-        private const uint RTP_VIDEO_TICK = 7500;  // ~12 fps at 90 kHz clock
-        private uint _audioRtsClock = 0;
+        // Camera timestamps can repeat or jump backwards (firmware v32).
+        private uint videoRtpClock, audioRtpClock;
 
         public event Action OnClose;
 
@@ -55,7 +54,12 @@ namespace V380Decoder.src
         // ── RTSP request reader ──────────────────────────────────
         void ReadLoop()
         {
-            var sb = new StringBuilder();
+            // RTSP over TCP carries both text requests and binary interleaved frames
+            // ("$" + channel + uint16 length + payload, RFC 2326 §10.12) on the same socket.
+            // Clients send RTCP receiver reports this way while playing; they must be
+            // skipped, not parsed as text, or the next request (e.g. a keep-alive OPTIONS)
+            // is garbled, answered with 501, and the client tears the session down.
+            var pending = new List<byte>(8192);
             var buf = new byte[4096];
             try
             {
@@ -63,20 +67,46 @@ namespace V380Decoder.src
                 {
                     int n = ns.Read(buf, 0, buf.Length);
                     if (n <= 0) break;
-                    sb.Append(Encoding.ASCII.GetString(buf, 0, n));
-                    string raw = sb.ToString();
-                    int end;
-                    while ((end = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal)) >= 0)
+                    pending.AddRange(new ArraySegment<byte>(buf, 0, n));
+
+                    while (pending.Count > 0)
                     {
-                        string req = raw[..(end + 4)];
-                        raw = raw[(end + 4)..];
-                        HandleRequest(req);
+                        if (pending[0] == (byte)'$')
+                        {
+                            if (pending.Count < 4) break;
+                            int frameLen = 4 + ((pending[2] << 8) | pending[3]);
+                            if (pending.Count < frameLen) break;
+                            pending.RemoveRange(0, frameLen);   // client RTCP, ignore
+                            continue;
+                        }
+
+                        int headerEnd = IndexOfHeaderEnd(pending);
+                        if (headerEnd < 0)
+                        {
+                            if (pending.Count > 64 * 1024) pending.Clear(); // junk, resync
+                            break;
+                        }
+                        string head = Encoding.ASCII.GetString(pending.GetRange(0, headerEnd).ToArray());
+                        int bodyLen = 0;
+                        var cl = System.Text.RegularExpressions.Regex.Match(head, @"(?im)^Content-Length:\s*(\d+)");
+                        if (cl.Success) bodyLen = int.Parse(cl.Groups[1].Value);
+                        if (pending.Count < headerEnd + bodyLen) break;
+                        pending.RemoveRange(0, headerEnd + bodyLen);
+                        HandleRequest(head);
                     }
-                    sb.Clear(); sb.Append(raw);
                 }
             }
             catch { }
             finally { Close(); }
+        }
+
+        // Index just past the first "\r\n\r\n", or -1.
+        static int IndexOfHeaderEnd(List<byte> b)
+        {
+            for (int i = 3; i < b.Count; i++)
+                if (b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r')
+                    return i + 1;
+            return -1;
         }
 
         // ── Authentication ──────────────────────────────────
@@ -136,7 +166,7 @@ namespace V380Decoder.src
             switch (method)
             {
                 case "OPTIONS":
-                    Reply(cseq, "Public: OPTIONS,DESCRIBE,SETUP,PLAY,TEARDOWN");
+                    Reply(cseq, "Public: OPTIONS,DESCRIBE,SETUP,PLAY,TEARDOWN,GET_PARAMETER,SET_PARAMETER");
                     break;
 
                 case "DESCRIBE":
@@ -151,12 +181,13 @@ namespace V380Decoder.src
                 case "SETUP":
                     {
                         bool isAudio = url.Contains("trackID=1");
+                        // Parse interleaved channels from client Transport header
+                        // e.g. Transport: RTP/AVP/TCP;unicast;interleaved=0-1
                         byte ch = (byte)(isAudio ? 2 : 0);
                         var m = System.Text.RegularExpressions.Regex.Match(transport, @"interleaved=(\d+)-(\d+)");
                         if (m.Success) ch = byte.Parse(m.Groups[1].Value);
-
-                        if (isAudio) audioCh = ch;
-                        else videoCh = ch;
+                        if (isAudio) { audioCh = ch; audioSetup = true; }
+                        else { videoCh = ch; videoSetup = true; }
 
                         Reply(cseq,
                             $"Transport: RTP/AVP/TCP;unicast;interleaved={ch}-{ch + 1}",
@@ -170,6 +201,11 @@ namespace V380Decoder.src
                         $"RTP-Info: url={url}/trackID=0;seq={videoSeq},url={url}/trackID=1;seq={audioSeq}");
                     playing = true;
                     Console.Error.WriteLine($"[RTSP#{id}] playing");
+                    break;
+
+                case "GET_PARAMETER":   // common keep-alive
+                case "SET_PARAMETER":
+                    Reply(cseq, "Session: 1");
                     break;
 
                 case "TEARDOWN":
@@ -202,130 +238,129 @@ namespace V380Decoder.src
             catch { alive = false; }
         }
 
-        // ── RTP video push  (H.264/H.265 Annex-B → RTP NAL/FU-A) ──────
+        // ── RTP video push (Annex-B H.264/H.265 → RTP) ──────────
         public void PushVideo(FrameData f)
         {
-            if (!playing) return;
+            if (!playing || !videoSetup) return;
 
-            // Use synthetic monotonically increasing RTP timestamps
-            // Camera timestamps are unreliable and cause non-monotonic DTS errors
-            _videoRtsClock += RTP_VIDEO_TICK;
+            // Advance once per access unit; use the advertised rate, or 12 fps.
+            uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
+            videoRtpClock += tick;
+            uint rts = videoRtpClock;
+            var nals = new List<byte[]>();
+            RtspServer.ParseNals(f.Payload, f.Codec, (_, nal) => nals.Add(nal));
 
-            if (server.IsH265)
+            for (int index = 0; index < nals.Count; index++)
             {
-                PushVideoH265(f.Payload, _videoRtsClock);
+                bool lastNal = index == nals.Count - 1;
+                if (f.Codec == VideoCodec.H265)
+                    PushH265Nal(nals[index], rts, lastNal);
+                else
+                    PushH264Nal(nals[index], rts, lastNal);
+            }
+        }
+
+        private void PushH264Nal(byte[] nal, uint timestamp, bool lastNal)
+        {
+            const int MaxPayload = 1400;
+            if (nal.Length <= MaxPayload)
+            {
+                SendRtp(
+                    videoCh, 96, videoSeq++, timestamp, videoSsrc,
+                    nal, 0, nal.Length, marker: lastNal);
                 return;
             }
 
-            uint rts = _videoRtsClock;
-            RtspServer.ParseNals(f.Payload, (nalType, nal) =>
+            byte nalHeader = nal[0];
+            byte fuIndicator = (byte)((nalHeader & 0xE0) | 28);
+            int offset = 1;
+            bool first = true;
+
+            while (offset < nal.Length)
             {
-                const int MTU = 1400;
-                if (nal.Length <= MTU)
-                {
-                    // Single NAL unit packet
-                    SendRtp(videoCh, 96, videoSeq++, rts, videoSsrc, nal, 0, nal.Length, marker: true);
-                }
-                else
-                {
-                    // FU-A fragmentation
-                    byte nalHdr = nal[0];
-                    byte fuInd = (byte)((nalHdr & 0xE0) | 28); // NRI from original, type=28
-                    int offset = 1; // skip original NAL header
-                    bool first = true;
+                int chunk = Math.Min(MaxPayload - 2, nal.Length - offset);
+                bool lastFragment = offset + chunk >= nal.Length;
+                byte fuHeader = (byte)(nalHeader & 0x1F);
+                if (first) fuHeader |= 0x80;
+                if (lastFragment) fuHeader |= 0x40;
 
-                    while (offset < nal.Length)
-                    {
-                        int chunk = Math.Min(MTU - 2, nal.Length - offset);
-                        bool last = offset + chunk >= nal.Length;
+                var fragment = new byte[2 + chunk];
+                fragment[0] = fuIndicator;
+                fragment[1] = fuHeader;
+                Array.Copy(nal, offset, fragment, 2, chunk);
 
-                        byte fuHdr = (byte)(nalHdr & 0x1F);              // NAL type
-                        if (first) fuHdr |= 0x80;                        // S bit
-                        if (last) fuHdr |= 0x40;                        // E bit
+                SendRtp(
+                    videoCh, 96, videoSeq++, timestamp, videoSsrc,
+                    fragment, 0, fragment.Length,
+                    marker: lastNal && lastFragment);
 
-                        var frag = new byte[2 + chunk];
-                        frag[0] = fuInd;
-                        frag[1] = fuHdr;
-                        Array.Copy(nal, offset, frag, 2, chunk);
-
-                        SendRtp(videoCh, 96, videoSeq++, rts, videoSsrc,
-                                frag, 0, frag.Length, marker: last);
-                        offset += chunk;
-                        first = false;
-                    }
-                }
-            });
+                offset += chunk;
+                first = false;
+            }
         }
 
-        // ── H.265 RTP push ──────────────────────────────────────────────
-        void PushVideoH265(byte[] data, uint rts)
+        private void PushH265Nal(byte[] nal, uint timestamp, bool lastNal)
         {
-            RtspServer.ParseNalsH265(data, (nalType, nal) =>
+            const int MaxPayload = 1400;
+            if (nal.Length < 2) return;
+
+            if (nal.Length <= MaxPayload)
             {
-                const int MTU = 1400;
-                // Non-VCL NAL types (32+): VPS, SPS, PPS, AUD, etc. — send as single units
-                if (nalType >= 32)
-                {
-                    if (nal.Length <= MTU)
-                    {
-                        SendRtp(videoCh, 96, videoSeq++, rts, videoSsrc, nal, 0, nal.Length, marker: false);
-                    }
-                    return;
-                }
+                SendRtp(
+                    videoCh, 97, videoSeq++, timestamp, videoSsrc,
+                    nal, 0, nal.Length, marker: lastNal);
+                return;
+            }
 
-                if (nal.Length <= MTU)
-                {
-                    // Single NAL unit packet
-                    SendRtp(videoCh, 96, videoSeq++, rts, videoSsrc, nal, 0, nal.Length, marker: true);
-                }
-                else
-                {
-                    // H.265 FU (Fragmentation Unit) - type 49
-                    byte nalHdr0 = nal[0];
-                    byte nalHdr1 = nal.Length > 1 ? nal[1] : (byte)0;
-                    byte fuIndicator = (byte)((nalHdr0 & 0x81) | (49 << 1)); // type=49 FU
-                    int offset = 2; // 2-byte H.265 NAL header
-                    bool first = true;
+            int nalType = (nal[0] >> 1) & 0x3F;
 
-                    while (offset < nal.Length)
-                    {
-                        int chunk = Math.Min(MTU - 3, nal.Length - offset);
-                        bool last = offset + chunk >= nal.Length;
+            // RFC 7798 section 4.4.3:
+            // two-byte PayloadHdr (type 49) + one-byte FU header.
+            byte payloadHeader0 = (byte)((nal[0] & 0x81) | (49 << 1));
+            byte payloadHeader1 = nal[1];
+            int offset = 2;
+            bool first = true;
 
-                        // FU header byte
-                        byte fuHdr = (byte)(nalType & 0x3F);
-                        if (first) fuHdr |= 0x80; // S bit
-                        if (last) fuHdr |= 0x40;  // E bit
+            while (offset < nal.Length)
+            {
+                int chunk = Math.Min(MaxPayload - 3, nal.Length - offset);
+                bool lastFragment = offset + chunk >= nal.Length;
+                byte fuHeader = (byte)nalType;
+                if (first) fuHeader |= 0x80;
+                if (lastFragment) fuHeader |= 0x40;
 
-                        var frag = new byte[3 + chunk];
-                        frag[0] = fuIndicator;
-                        frag[1] = nalHdr1; // keep second header byte
-                        frag[2] = fuHdr;
-                        Array.Copy(nal, offset, frag, 3, chunk);
+                var fragment = new byte[3 + chunk];
+                fragment[0] = payloadHeader0;
+                fragment[1] = payloadHeader1;
+                fragment[2] = fuHeader;
+                Array.Copy(nal, offset, fragment, 3, chunk);
 
-                        SendRtp(videoCh, 96, videoSeq++, rts, videoSsrc,
-                                frag, 0, frag.Length, marker: last);
-                        offset += chunk;
-                        first = false;
-                    }
-                }
-            });
+                SendRtp(
+                    videoCh, 97, videoSeq++, timestamp, videoSsrc,
+                    fragment, 0, fragment.Length,
+                    marker: lastNal && lastFragment);
+
+                offset += chunk;
+                first = false;
+            }
         }
 
-        // ── RTP audio push  (PCMA raw samples) ──────────────────
+        // ── RTP audio push (negotiated 8 kHz mono samples) ──────
         public void PushAudio(FrameData f)
         {
-            if (!playing) return;
+            if (!playing || !audioSetup) return;
 
             // Use synthetic RTP timestamps to prevent DTS discontinuities
             // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet
-            const int CHUNK = 160;
+            int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
+            if (f.Payload == null || f.Payload.Length % bytesPerSample != 0) return;
+            int CHUNK = 160 * bytesPerSample;
             for (int off = 0; off < f.Payload.Length; off += CHUNK)
             {
                 int len = Math.Min(CHUNK, f.Payload.Length - off);
-                SendRtp(audioCh, 8, audioSeq++, _audioRtsClock, audioSsrc,
+                SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, audioRtpClock, audioSsrc,
                         f.Payload, off, len, marker: false);
-                _audioRtsClock += (uint)CHUNK;
+                audioRtpClock += (uint)(len / bytesPerSample);
             }
         }
 
