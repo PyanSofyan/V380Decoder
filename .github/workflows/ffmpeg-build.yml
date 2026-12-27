@@ -2,19 +2,13 @@ name: Build bundled FFmpeg
 
 on:
   workflow_call:
-  pull_request:
-    paths:
-      - 'scripts/build-ffmpeg.sh'
-      - 'scripts/test-bundled-ffmpeg.py'
-      - '.github/workflows/ffmpeg-build.yml'
-      - '.github/workflows/release.yaml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -51,11 +45,24 @@ jobs:
         run: |
           binary="$RUNNER_TEMP/ffmpeg/ffmpeg"
           if [[ -n "$EMULATOR" ]]; then
-            printf '#!/bin/sh\nexec %s "%s" "$@"\n' "$EMULATOR" "$binary" > "$RUNNER_TEMP/run-ffmpeg"
+            case "${{ matrix.rid }}" in
+              linux-arm64) sysroot=/usr/aarch64-linux-gnu ;;
+              linux-arm) sysroot=/usr/arm-linux-gnueabihf ;;
+            esac
+            printf '#!/bin/sh\nexec %s -L "%s" "%s" "$@"\n' "$EMULATOR" "$sysroot" "$binary" > "$RUNNER_TEMP/run-ffmpeg"
             chmod +x "$RUNNER_TEMP/run-ffmpeg"
             binary="$RUNNER_TEMP/run-ffmpeg"
           fi
           python3 scripts/test-bundled-ffmpeg.py "$binary"
+      - name: Verify Linux system library linkage
+        if: matrix.runner != 'windows'
+        run: |
+          readelf -d "$RUNNER_TEMP/ffmpeg/ffmpeg" | tee /tmp/ffmpeg-deps
+          grep -q 'Shared library: \[libc.so.6\]' /tmp/ffmpeg-deps
+          if grep -E 'NEEDED.*(libx264|libavcodec|libavformat|libavfilter|libavutil)' /tmp/ffmpeg-deps; then
+            echo "Unexpected external codec library" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-${{ matrix.rid }}

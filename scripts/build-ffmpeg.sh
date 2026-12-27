@@ -47,6 +47,10 @@ else
 fi
 
 jobs=${BUILD_JOBS:-2}
+# Link the codec libraries statically, but use the Linux system libc dynamically.
+# On Windows use the MinGW runtimes and OS DLLs without a separate codec DLL.
+system_ldflags=""
+if [[ "$os" == mingw32 ]]; then system_ldflags="-static"; fi
 (
   cd "$work/x264"
   ./configure --host="$host" --cross-prefix="$host-" --prefix="$prefix" \
@@ -61,7 +65,7 @@ jobs=${BUILD_JOBS:-2}
   ./configure --arch="$arch" --target-os="$os" --cross-prefix="$host-" \
     --enable-cross-compile --enable-static --disable-shared --enable-gpl --enable-libx264 \
     --pkg-config=pkg-config --pkg-config-flags=--static --extra-cflags="-I$prefix/include" \
-    --extra-ldflags="-L$prefix/lib -static" \
+    --extra-ldflags="-L$prefix/lib $system_ldflags" \
     --disable-autodetect --disable-network --disable-doc --disable-debug \
     --disable-ffplay --disable-ffprobe --disable-everything --enable-ffmpeg \
     --enable-protocol=pipe,file --enable-demuxer=h264,hevc,mjpeg,rawvideo,image2,image2pipe \
@@ -71,6 +75,7 @@ jobs=${BUILD_JOBS:-2}
   make -j"$jobs"
   cp "ffmpeg$ext" "$dest/ffmpeg$ext"
   cp COPYING.GPLv2 "$dest/LICENSE-FFmpeg.txt"
+  cp LICENSE.md "$dest/FFmpeg-LICENSE-details.md"
   cp "$work/x264/COPYING" "$dest/LICENSE-x264.txt"
 )
 # Include source/build provenance and the corresponding source in the release.
@@ -79,9 +84,34 @@ FFmpeg, built with GPL libx264 (GPL-2.0-or-later)
 FFmpeg source: https://github.com/FFmpeg/FFmpeg/commit/$ffmpeg_commit
 x264 source: https://github.com/mirror/x264/commit/$x264_commit
 Target: $rid
-The accompanying ffmpeg-sources.tar.gz release asset contains both source
-trees and the build script. License texts are included alongside the binary.
+FFmpeg and x264 are separate third-party software, not authored by V380Decoder.
+FFmpeg: https://ffmpeg.org/ ; x264: https://www.videolan.org/developers/x264.html
+The corresponding source and build instructions can be downloaded from the
+same GitHub release page as this binary, in ffmpeg-sources.tar.gz.
+License texts are included alongside the binary. The software is distributed
+without warranty; see the included license texts.
 NOTICE
+{
+  echo "Target: $rid"
+  echo "FFmpeg commit: $ffmpeg_commit"
+  echo "x264 commit: $x264_commit"
+  cat /etc/os-release
+  "$host-gcc" --version
+  if command -v dpkg-query >/dev/null; then
+    dpkg-query -W -f='${Package} ${Version}\n' | sort
+  fi
+} > "$dest/FFmpeg-build-info.txt"
+# Preserve the notices for the distro-provided compiler/runtime packages used
+# in the build (particularly the MinGW runtime on Windows).
+if [[ -d /usr/share/doc ]]; then
+  {
+    for doc in /usr/share/doc/{gcc-*,libgcc-*,mingw-w64*,libwinpthread*}/copyright; do
+      [[ -f "$doc" ]] || continue
+      printf '\n=== %s ===\n' "$doc"
+      cat "$doc"
+    done
+  } > "$dest/FFmpeg-toolchain-notices.txt"
+fi
 (
   cd "$dest"
   sha256sum "ffmpeg$ext" > FFmpeg.sha256
@@ -91,6 +121,8 @@ if [[ "$rid" == linux-x64 && -z "${FFMPEG_SOURCE_DIR:-}" ]]; then
   git -C "$work/ffmpeg" archive --prefix=ffmpeg/ "$ffmpeg_commit" | tar -xf - -C "$work/sources"
   git -C "$work/x264" archive --prefix=x264/ "$x264_commit" | tar -xf - -C "$work/sources"
   cp "$repo/scripts/build-ffmpeg.sh" "$work/sources/"
+  cp "$repo/scripts/FFmpeg-SOURCE-README.md" "$work/sources/README.md"
+  cp "$repo/.github/workflows/ffmpeg-build.yml" "$work/sources/"
   cp "$dest/FFmpeg-NOTICE.txt" "$work/sources/"
   tar -czf "$dest/ffmpeg-sources.tar.gz" -C "$work/sources" .
 fi

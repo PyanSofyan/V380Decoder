@@ -472,4 +472,19 @@ The release workflow builds pinned FFmpeg and x264 source for each supported
 architecture, and tests decoding, encoding and JPEG output. FFmpeg is
 GPL-2.0-or-later when built with libx264. License notices and the executable
 checksum are included with the binary; the corresponding source and build
-script are distributed as `ffmpeg-sources.tar.gz` in the same release.
+script are distributed as `ffmpeg-sources.tar.gz` (with a SHA-256 checksum)
+in the same release. The source archive includes offline rebuild instructions
+and the exact build script; each platform archive includes third-party notices
+and compiler/build information. FFmpeg runs as a separate process, rather
+than being linked into V380Decoder.
+
+Linux builds use the system glibc (built on Ubuntu 22.04) and do not bundle
+the C library. Alpine/musl-only systems need a compatible system FFmpeg.
+Docker builds from the Dockerfile install the distro FFmpeg package; anyone
+redistributing a prebuilt Docker image must also account for the licenses
+and corresponding sources of the packages in that image.
+
+The PR workflow uses the same packaging steps as release builds, verifies both
+the archive and executable checksums, and smoke-tests the executable from the
+final archive on native x64 Linux and Windows runners. It never publishes a
+release for a pull request.
