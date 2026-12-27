@@ -17,7 +17,16 @@ case "$rid" in
   *) echo "Unsupported RID: $rid" >&2; exit 1 ;;
 esac
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    for log in "$work/x264/config.log" "$work/ffmpeg/ffbuild/config.log"; do
+      if [[ -f "$log" ]]; then echo "=== $log ===" >&2; tail -n 100 "$log" >&2; fi
+    done
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 prefix="$work/prefix"
 mkdir -p "$dest" "$prefix"
 

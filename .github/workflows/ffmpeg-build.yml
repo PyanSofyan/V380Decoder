@@ -23,10 +23,10 @@ jobs:
             packages: gcc
             runner: ''
           - rid: linux-arm64
-            packages: gcc-aarch64-linux-gnu qemu-user-static
+            packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
             runner: qemu-aarch64-static
           - rid: linux-arm
-            packages: gcc-arm-linux-gnueabihf qemu-user-static
+            packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user-static
             runner: qemu-arm-static
           - rid: win-x64
             packages: gcc-mingw-w64-x86-64
