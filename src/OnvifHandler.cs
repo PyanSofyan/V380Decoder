@@ -37,7 +37,8 @@ namespace V380Decoder.src
     {
       string action = request.Action;
       var clock = ctx.Items[OnvifClock.ContextKey] as OnvifClock ?? new OnvifClock();
-      string media = OnvifMedia.Handle(request, ctx, camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12), rtspPort, camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma);
+      string media = OnvifMedia.Handle(request, ctx, camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12), rtspPort, camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma,
+        camera?.snapshotManager.IsAvailable ?? true, camera == null || FFmpegResolver.Current?.H264Compatibility == true);
       if (media != null)
       {
         if (XDocument.Parse(media).Descendants().Any(e => e.Name.LocalName == "Fault")) ctx.Response.StatusCode = 400;
@@ -55,7 +56,7 @@ namespace V380Decoder.src
         return OnvifSoap.Envelope(new XElement((XNamespace)request.Namespace + "SetSystemDateAndTimeResponse"));
       }
       else if (device && Match("GetDeviceInformation")) return RespGetDeviceInformation(camera);
-      else if (device && Match("GetServices")) return OnvifServices.GetServices(ctx, request.Parameter("IncludeCapability") == "true");
+      else if (device && Match("GetServices")) return OnvifServices.GetServices(ctx, request.Parameter("IncludeCapability") == "true", camera?.snapshotManager.IsAvailable ?? true);
       else if (device && Match("GetScopes")) return RespGetScopes();
       else if (device && Match("GetNetworkInterfaces")) return RespGetNetworkInterfaces(camera);
       else if (device && Match("GetDNS")) return RespGetDNS();
