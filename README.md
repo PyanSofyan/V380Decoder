@@ -358,6 +358,7 @@ Responses are not cacheable. Credentials, tickets, AES keys and exception text a
 The flat JSON schema (`schema_version: 1`) includes camera identity, last successful connection information,
 connection attempts, protocol errors, validated transport fragments, media statistics and RTSP subscribers.
 It is intended for a single poll with dependent Zabbix items.
+For installation and configuration, see [Zabbix 7.4 monitoring](monitoring/README.md).
 
 - `*_total` counters are process-local and survive reconnects, but reset on process restart.
   Reconnect attempts count each new attempt after the first (including deliberate quality changes).

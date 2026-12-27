@@ -1,0 +1,43 @@
+# Disposable test environment, never use these test credentials in production.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix-ci-db-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zabbix -d zabbix"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  server:
+    image: zabbix/zabbix-server-pgsql:alpine-7.4-latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_SERVER_HOST: postgres
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix-ci-db-only
+      ZBX_CACHEUPDATEFREQUENCY: "5"
+  web:
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.4-latest
+    depends_on:
+      - server
+    environment:
+      DB_SERVER_HOST: postgres
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: zabbix-ci-db-only
+      ZBX_SERVER_HOST: server
+      PHP_TZ: UTC
+    ports:
+      - "127.0.0.1:18080:8080"
+  metrics:
+    image: python:3.12-alpine
+    working_dir: /workspace
+    volumes:
+      - ../..:/workspace:ro
+    command: ["python", "tests/monitoring/fixture.py"]

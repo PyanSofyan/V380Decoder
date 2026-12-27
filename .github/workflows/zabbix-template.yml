@@ -1,0 +1,50 @@
+name: Zabbix template
+
+on:
+  push:
+    branches: [main, "agent/**"]
+    paths:
+      - 'monitoring/**'
+      - 'tests/monitoring/**'
+      - 'src/CameraMonitoring.cs'
+      - 'src/WebServer.cs'
+      - 'Program.cs'
+      - '.github/workflows/zabbix-template.yml'
+  pull_request:
+    paths:
+      - 'monitoring/**'
+      - 'tests/monitoring/**'
+      - 'src/CameraMonitoring.cs'
+      - 'src/WebServer.cs'
+      - 'Program.cs'
+      - '.github/workflows/zabbix-template.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  zabbix-7-4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: zabbix-template-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate template and decoder schema
+        run: |
+          python -m pip install PyYAML==6.0.3
+          python -m unittest discover -s tests/monitoring -v
+      - name: Start disposable Zabbix 7.4
+        run: docker compose -f tests/monitoring/compose.yml up -d
+      - name: Import, link and poll via Zabbix 7.4
+        run: python tests/monitoring/integration.py
+      - name: Show test service logs on failure
+        if: failure()
+        run: docker compose -f tests/monitoring/compose.yml logs --tail=100
+      - name: Remove disposable services and storage
+        if: always()
+        run: docker compose -f tests/monitoring/compose.yml down -v --remove-orphans
