@@ -177,16 +177,18 @@ namespace V380Decoder.src
                 case "DESCRIBE":
                     {
                         string sdp;
-                        try { sdp = server.Describe(CompatibilityVideo); }
+                        bool sub = Uri.TryCreate(url, UriKind.Absolute, out var describeUri) &&
+                            describeUri.AbsolutePath.TrimEnd('/').EndsWith("/sub", StringComparison.Ordinal);
+                        try { sdp = server.Describe(CompatibilityVideo, sub); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         {
                             Console.Error.WriteLine($"[RTSP#{id}] Video stream unavailable: {ex.Message}");
                             Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n");
                             break;
                         }
-                        byte[] body = Encoding.ASCII.GetBytes(sdp);
+                        byte[] body = Encoding.UTF8.GetBytes(sdp);
                         Send($"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n" +
-                             $"Content-Type: application/sdp\r\nContent-Base: {publicUrl.TrimEnd('/')}/\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
+                             $"Content-Type: application/sdp\r\nContent-Base: {publicUrl.TrimEnd('/')}/\r\nContent-Length: {body.Length}\r\n\r\n", body);
                         break;
                     }
 
@@ -279,12 +281,17 @@ namespace V380Decoder.src
             Send(sb.ToString());
         }
 
-        void Send(string s)
+        void Send(string s, byte[] body = null)
         {
             try
             {
                 byte[] b = Encoding.ASCII.GetBytes(s);
-                lock (ns) { ns.Write(b, 0, b.Length); ns.Flush(); }
+                lock (ns)
+                {
+                    ns.Write(b, 0, b.Length);
+                    if (body != null) ns.Write(body, 0, body.Length);
+                    ns.Flush();
+                }
             }
             catch { alive = false; }
         }

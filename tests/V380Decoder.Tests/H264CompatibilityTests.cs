@@ -54,7 +54,7 @@ public class H264CompatibilityTests
     [Fact]
     public async Task NativeHevcAndCompatibilityH264PlayTogetherThroughRealRtsp()
     {
-        var server = new RtspServer(0, false, "", "");
+        var server = new RtspServer(0, false, "", "", cameraName: "Камера 🚪");
         server.Start();
         using var native = new TcpClient();
         using var legacy = new TcpClient();
@@ -80,17 +80,21 @@ public class H264CompatibilityTests
             string root = $"rtsp://127.0.0.1:{server.BoundPort}/live";
             string original = await Request(native.GetStream(), $"DESCRIBE {root} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
             Assert.Contains("H265/90000", original);
+            Assert.Contains("s=Камера 🚪\r\n", original);
             string compatible = await Request(legacy.GetStream(), $"DESCRIBE {root}/h264 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
             Assert.StartsWith("RTSP/1.0 200", compatible);
             Assert.Contains("H264/90000", compatible);
+            Assert.Contains("s=Камера 🚪\r\n", compatible);
             Assert.DoesNotContain("H265/90000", compatible);
             Assert.Contains("sprop-parameter-sets=", compatible);
             string sub = $"rtsp://127.0.0.1:{server.BoundPort}/sub";
             string compatibleSub = root + "/h264/sub";
             string nativeSubSdp = await Request(nativeSub.GetStream(), $"DESCRIBE {sub} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
             Assert.Contains("H265/90000", nativeSubSdp);
+            Assert.Contains("s=Камера 🚪 Sub\r\n", nativeSubSdp);
             string legacySubSdp = await Request(legacySub.GetStream(), $"DESCRIBE {compatibleSub} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
             Assert.Contains("H264/90000", legacySubSdp);
+            Assert.Contains("s=Камера 🚪 Sub\r\n", legacySubSdp);
             Assert.DoesNotContain("H265/90000", legacySubSdp);
             foreach (var (client, path) in new[] { (native, root), (legacy, root + "/h264"), (nativeSub, sub), (legacySub, compatibleSub) })
             {
@@ -103,6 +107,7 @@ public class H264CompatibilityTests
             Assert.Equal(96, await VideoPayloadType(legacySub.GetStream()));
             original = await Request(native.GetStream(), $"DESCRIBE {root} RTSP/1.0\r\nCSeq: 4\r\n\r\n", discardRtp: true);
             Assert.Contains("H265/90000", original);
+            Assert.Contains("s=Камера 🚪\r\n", original);
         }
         finally { cancel.Cancel(); await feed; server.Dispose(); }
     }
@@ -143,7 +148,7 @@ public class H264CompatibilityTests
         {
             byte[] body = new byte[int.Parse(length.Split(':')[1])];
             await stream.ReadExactlyAsync(body, timeout.Token);
-            text += Encoding.ASCII.GetString(body);
+            text += new UTF8Encoding(false, true).GetString(body);
         }
         return text;
     }

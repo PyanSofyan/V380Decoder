@@ -57,7 +57,7 @@ namespace V380Decoder.src
       }
       else if (device && Match("GetDeviceInformation")) return RespGetDeviceInformation(camera);
       else if (device && Match("GetServices")) return OnvifServices.GetServices(ctx, request.Parameter("IncludeCapability") == "true", camera?.snapshotManager.IsAvailable ?? true);
-      else if (device && Match("GetScopes")) return RespGetScopes();
+      else if (device && Match("GetScopes")) return RespGetScopes(CameraName.From(ctx));
       else if (device && Match("GetNetworkInterfaces")) return RespGetNetworkInterfaces(camera);
       else if (device && Match("GetDNS")) return RespGetDNS();
       else if (device && Match("GetNTP")) return RespGetNTP();
@@ -180,7 +180,7 @@ namespace V380Decoder.src
                 <tds:HardwareId>{camera?.GetDeviceVersion() ?? ""}</tds:HardwareId>
               </tds:GetDeviceInformationResponse>");
 
-    private static string RespGetScopes() => Envelope(@"
+    private static string RespGetScopes(string name) => Envelope($@"
               <tds:GetScopesResponse>
                 <tds:Scopes>
                   <tt:ScopeDef>Fixed</tt:ScopeDef>
@@ -196,7 +196,7 @@ namespace V380Decoder.src
                 </tds:Scopes>
                 <tds:Scopes>
                   <tt:ScopeDef>Configurable</tt:ScopeDef>
-                  <tt:ScopeItem>onvif://www.onvif.org/name/V380</tt:ScopeItem>
+                  <tt:ScopeItem>{CameraName.NameScope(name)}</tt:ScopeItem>
                 </tds:Scopes>
                 <tds:Scopes>
                   <tt:ScopeDef>Configurable</tt:ScopeDef>

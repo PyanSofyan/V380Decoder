@@ -10,11 +10,11 @@ internal static class OnvifMedia
     // clients of HEVC cameras, both reference the same compatibility encoder.
     internal const int ProfileCount = 2;
     private sealed record MediaProfile(string Token, string EncoderToken, string Name, bool IsSub);
-    private static MediaProfile[] Profiles(bool compatibility) => compatibility
-        ? [new("Profile_H264", "VideoEnc_H264", "V380 Live", false),
-           new("Profile_H264_2", "VideoEnc_H264_2", "V380 Sub", true)]
-        : [new("Profile_1", "VideoEnc_1", "V380 Live", false),
-           new("Profile_2", "VideoEnc_2", "V380 Sub", true)];
+    private static MediaProfile[] Profiles(bool compatibility, string cameraName) => compatibility
+        ? [new("Profile_H264", "VideoEnc_H264", CameraName.ProfileName(cameraName, false), false),
+           new("Profile_H264_2", "VideoEnc_H264_2", CameraName.ProfileName(cameraName, true), true)]
+        : [new("Profile_1", "VideoEnc_1", CameraName.ProfileName(cameraName, false), false),
+           new("Profile_2", "VideoEnc_2", CameraName.ProfileName(cameraName, true), true)];
 
     private static XElement E(string name, object value) => new(T + name, value);
     private static XElement Entity(XName name, string token, string display, int useCount, params object[] fields) =>
@@ -23,7 +23,7 @@ internal static class OnvifMedia
     private static XElement Multicast() => new(T + "Multicast", new XElement(T + "Address", E("Type", "IPv4"), E("IPv4Address", "0.0.0.0")),
         E("Port", 0), E("TTL", 0), E("AutoStart", false));
     private static string VideoSourceToken(bool compatibility) => compatibility ? "VideoSource_H264" : "VideoSource_1";
-    private static string VideoSourceConfigToken(bool compatibility) => compatibility ? "VideoSrcCfg_H264" : "VideoSrcCfg_1";
+    internal static string VideoSourceConfigToken(bool compatibility) => compatibility ? "VideoSrcCfg_H264" : "VideoSrcCfg_1";
     private static XElement VideoSource(XName name, VideoStreamInfo info, bool compatibility) =>
         Entity(name, VideoSourceConfigToken(compatibility), "VideoSource", ProfileCount,
         E("SourceToken", VideoSourceToken(compatibility)), new XElement(T + "Bounds", new XAttribute("x", 0), new XAttribute("y", 0),
@@ -66,6 +66,8 @@ internal static class OnvifMedia
     {
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         return new XElement(ns + "Capabilities", new XAttribute("SnapshotUri", snapshots),
+            // Read-only name metadata is not full ONVIF OSD support.
+            new XAttribute("OSD", false),
             new XElement(ns + "ProfileCapabilities", new XAttribute("MaximumNumberOfProfiles", ProfileCount),
                 media2 ? new XAttribute("ConfigurationsSupported", "VideoSource AudioSource VideoEncoder AudioEncoder PTZ") : null),
             new XElement(ns + "StreamingCapabilities", media2 ? new XAttribute("RTSPStreaming", true) : null,
@@ -80,6 +82,8 @@ internal static class OnvifMedia
         if (compatibility) info = H264CompatibilityStream.OutputInfo(info);
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         string action = request.Action;
+        if (OnvifOsd.IsOperation(action))
+            return OnvifOsd.Handle(request, ctx, compatibility);
         if (compatibility && !compatibilityAvailable && action is
             "GetProfiles" or "GetProfile" or "GetStreamUri" or
             "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
@@ -89,7 +93,7 @@ internal static class OnvifMedia
 
         // Never search the SOAP body with regex or rewrite serialized XML.
         // Match only the exact, namespace-qualified request parameters.
-        var profiles = Profiles(compatibility);
+        var profiles = Profiles(compatibility, CameraName.From(ctx));
         string profileParameter = media2 && action == "GetProfiles" ? "Token" : "ProfileToken";
         if (request.Operation.Elements(ns + profileParameter).Skip(1).Any() ||
             request.Operation.Elements(ns + "ConfigurationToken").Skip(1).Any())
