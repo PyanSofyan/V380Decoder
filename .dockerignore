@@ -1,0 +1,6 @@
+.git
+**/bin
+**/obj
+tests/
+ffmpeg-out/
+**/__pycache__

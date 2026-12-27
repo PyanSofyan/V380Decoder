@@ -4,34 +4,93 @@ on:
   push:
     branches: [main, "agent/**"]
   pull_request:
+  schedule:
+    - cron: '30 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
-      - run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-      - run: dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
-      - name: Verify that vulnerable libraries are not in the dependency graph
+      - name: Build production Docker image
+        run: docker build --pull --platform linux/amd64 -t v380decoder:ci .
+      - name: Test production Docker image
+        run: bash scripts/test-docker-image.sh v380decoder:ci linux/amd64
+      - name: Use the exact bundled FFmpeg in .NET tests
         run: |
+          mkdir -p "$RUNNER_TEMP/v380-ffmpeg"
+          cid=$(docker create v380decoder:ci)
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          docker cp "$cid:/app/ffmpeg" "$RUNNER_TEMP/v380-ffmpeg/ffmpeg"
+          chmod +x "$RUNNER_TEMP/v380-ffmpeg/ffmpeg"
+          echo "V380_FFMPEG_PATH=$RUNNER_TEMP/v380-ffmpeg/ffmpeg" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/v380-ffmpeg" >> "$GITHUB_PATH"
+      - name: Restore and test with xUnit v3
+        run: |
+          dotnet restore V380Decoder.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -p:WarningsAsErrors=NU1900%3BNU1903%3BNU1904%3BNU1905
+          dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release --no-restore --logger "console;verbosity=normal" --logger "trx;LogFileName=tests.trx" --results-directory "$RUNNER_TEMP/v380-tests"
+          python3 scripts/check-test-discovery.py "$RUNNER_TEMP/v380-tests/tests.trx"
+      - name: Audit production and test NuGet dependencies
+        run: |
+          dotnet list V380Decoder.sln package --include-transitive --vulnerable --format json > vulnerable.json
           dotnet list V380Decoder.csproj package --include-transitive --format json > packages.json
-          python3 - <<'PYTHON'
-          import json
-          data = json.load(open("packages.json"))
-          names = {p["id"].lower() for project in data["projects"]
-                   for framework in project["frameworks"]
-                   for key in ("topLevelPackages", "transitivePackages")
-                   for p in framework.get(key, [])}
-          assert not ({"sixlabors.imagesharp", "h264sharp"} & names), names
-          PYTHON
+          python3 scripts/check-nuget-dependencies.py vulnerable.json packages.json
+      - name: Scan production image for high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: image
+          image-ref: v380decoder:ci
+          format: table
+          severity: HIGH,CRITICAL
+          # Report existing base-image findings visibly, without preventing an
+          # update solely because an upstream package has no published fix yet.
+          exit-code: '0'
+          ignore-unfixed: false
+
+  docker-platforms:
+    name: Docker (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/arm64
+            runner: ubuntu-26.04-arm
+          - platform: linux/arm/v7
+            runner: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.platform == 'linux/arm/v7'
+        with:
+          platforms: arm
+      - name: Build production image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: docker build --pull --platform "$PLATFORM" -t v380decoder:ci .
+      - name: Test production image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: bash scripts/test-docker-image.sh v380decoder:ci "$PLATFORM"
 
   docker-recreate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test Docker recreation logic
         run: |
           sh -n scripts/recreate_v380.sh

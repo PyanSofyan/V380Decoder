@@ -1,4 +1,4 @@
-# Zabbix 7.4 monitoring for V380Decoder
+# Zabbix 7.4 / 8.0 monitoring for V380Decoder
 
 This integration monitors the **camera's decoded media reception**, not only the Docker container or listening TCP port. It works with a V380Decoder build that includes the camera telemetry API, independently of the original camera's SNMP capabilities.
 
@@ -28,7 +28,7 @@ Without `--secure`, the metrics endpoint returns HTTP 403. Without `--enable-api
 
 ## Install the Zabbix template
 
-1. In Zabbix 7.4, go to **Data collection → Templates → Import**, and select [zabbix_7.4_v380decoder.yaml](zabbix_7.4_v380decoder.yaml).
+1. In Zabbix 7.4 or 8.0, go to **Data collection → Templates → Import**, and select [zabbix_7.4_v380decoder.yaml](zabbix_7.4_v380decoder.yaml).
 2. Create one Zabbix host per decoder instance and link **V380 Decoder by HTTP**. **Do not add a host interface**: the HTTP agent resolves the decoder address from `{$V380.HOST}`. No Zabbix agent or SNMP is required.
 3. Set `{$V380.HOST}` to the decoder server's reachable IP address or DNS name (for example `192.0.2.10`), and `{$V380.HTTP.PORT}` to the mapped API port (default `8080`). Set `{$V380.USER}` to the configured username and override `{$V380.PASSWORD}` on the **host level as Secret text**. The host macro can be shared at template level if all decoders run on one server. Do not save real credentials in the template.
 4. If using an HTTPS reverse proxy, set `{$V380.SCHEME}` to `https`; adjust port as needed. The template verifies the HTTPS certificate and hostname and does not follow redirects. Use the final endpoint URL and a certificate trusted by the Zabbix server or proxy. The default polling interval macro is `{$V380.UPDATE.INTERVAL}=30s`; keep it at 30s or less for the default alert thresholds.
@@ -70,4 +70,4 @@ The original `GET /api/status` behavior remains unchanged for compatibility. Use
 dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
 ```
 
-Tests include telemetry counter updates and security of the metrics endpoint. The monitoring workflow additionally validates all API field mappings against the C# snapshot definition, imports and re-imports the template into a disposable Zabbix 7.4 installation, links it to a host and polls an authenticated HTTP fixture using the same schema. See `tests/monitoring`. Physical camera behavior and your own deployment/network configuration still need local verification.
+Tests include telemetry counter updates and security of the metrics endpoint. The monitoring workflow additionally validates all API field mappings against the C# snapshot definition, imports and re-imports the template into disposable Zabbix 7.4 and 8.0 installations (PostgreSQL 19.0), links it to a host and polls an authenticated HTTP fixture using the same schema. See `tests/monitoring`. Physical camera behavior and your own deployment/network configuration still need local verification.

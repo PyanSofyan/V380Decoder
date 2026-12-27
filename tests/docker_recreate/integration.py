@@ -17,7 +17,7 @@ def run(*args, **kwargs):
 
 
 def build(directory, tag, body):
-    (directory / "Dockerfile").write_text("FROM busybox:1.37\n" + body + "\n"
+    (directory / "Dockerfile").write_text("FROM busybox:1.38.0\n" + body + "\n"
                                          'VOLUME ["/anonymous"]\nCMD ["sleep", "600"]\n')
     iid = directory / "iid"
     run("build", "--iidfile", str(iid), "-t", tag, str(directory))

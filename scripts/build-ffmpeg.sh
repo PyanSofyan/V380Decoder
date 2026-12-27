@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build the small, offline FFmpeg distribution used by the release workflow.
+# Build the small, offline FFmpeg distribution used by Docker and release workflows.
 set -euo pipefail
 
 rid=${1:?Usage: build-ffmpeg.sh RID OUTPUT_DIR}
 dest=$(realpath -m "${2:?Missing output directory}")
 repo=$(cd "$(dirname "$0")/.." && pwd)
-# Auditable immutable upstream source commits (FFmpeg n9.1; x264 stable).
-ffmpeg_commit=74e4393595cf2b5857f0da925c4e0dd74ea306e5
+# Auditable immutable upstream source commits (FFmpeg release/9.1 (post-9.1 fixes); x264 stable).
+ffmpeg_commit=6348f3be9f19bfe5c84143d41e4e93fc566030c9
 x264_commit=31e19f92f00c7003fa115047ce50978bc98c3a0d
 case "$rid" in
   linux-x64)   host=x86_64-linux-gnu;    arch=x86_64; os=linux;   ext="" ;;
@@ -87,7 +87,8 @@ Target: $rid
 FFmpeg and x264 are separate third-party software, not authored by V380Decoder.
 FFmpeg: https://ffmpeg.org/ ; x264: https://www.videolan.org/developers/x264.html
 The corresponding source and build instructions can be downloaded from the
-same GitHub release page as this binary, in ffmpeg-sources.tar.gz.
+same GitHub release page as this binary, in ffmpeg-sources.tar.gz, or found
+in the Docker image at /app/ffmpeg-sources.tar.gz.
 License texts are included alongside the binary. The software is distributed
 without warranty; see the included license texts.
 NOTICE
@@ -116,13 +117,14 @@ fi
   cd "$dest"
   sha256sum "ffmpeg$ext" > FFmpeg.sha256
 )
-if [[ "$rid" == linux-x64 && -z "${FFMPEG_SOURCE_DIR:-}" ]]; then
+if [[ -z "${FFMPEG_SOURCE_DIR:-}" && ( "$rid" == linux-x64 || "${FFMPEG_PACKAGE_SOURCE:-0}" == 1 ) ]]; then
   mkdir -p "$work/sources"
   git -C "$work/ffmpeg" archive --prefix=ffmpeg/ "$ffmpeg_commit" | tar -xf - -C "$work/sources"
   git -C "$work/x264" archive --prefix=x264/ "$x264_commit" | tar -xf - -C "$work/sources"
   cp "$repo/scripts/build-ffmpeg.sh" "$work/sources/"
   cp "$repo/scripts/FFmpeg-SOURCE-README.md" "$work/sources/README.md"
   cp "$repo/.github/workflows/ffmpeg-build.yml" "$work/sources/"
+  cp "$repo/Dockerfile" "$work/sources/"
   cp "$dest/FFmpeg-NOTICE.txt" "$work/sources/"
   tar -czf "$dest/ffmpeg-sources.tar.gz" -C "$work/sources" .
 fi

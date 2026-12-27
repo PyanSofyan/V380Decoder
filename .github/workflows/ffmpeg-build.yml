@@ -8,7 +8,12 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
+    # Keep the older glibc ABI for portable Linux release binaries.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -29,21 +34,23 @@ jobs:
             packages: gcc-mingw-w64-i686
             runner: windows
     steps:
-      - uses: actions/checkout@v4
       - name: Install build tools
         env:
           PACKAGES: ${{ matrix.packages }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config nasm $PACKAGES
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config nasm git ca-certificates python3 $PACKAGES
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build pinned FFmpeg and x264
-        run: bash scripts/build-ffmpeg.sh ${{ matrix.rid }} "$RUNNER_TEMP/ffmpeg"
+        run: bash scripts/build-ffmpeg.sh ${{ matrix.rid }} "$GITHUB_WORKSPACE/ffmpeg-out"
       - name: Test Linux binary
         if: matrix.runner != 'windows'
         env:
           EMULATOR: ${{ matrix.runner }}
         run: |
-          binary="$RUNNER_TEMP/ffmpeg/ffmpeg"
+          binary="$GITHUB_WORKSPACE/ffmpeg-out/ffmpeg"
           if [[ -n "$EMULATOR" ]]; then
             case "${{ matrix.rid }}" in
               linux-arm64) sysroot=/usr/aarch64-linux-gnu ;;
@@ -57,16 +64,21 @@ jobs:
       - name: Verify Linux system library linkage
         if: matrix.runner != 'windows'
         run: |
-          readelf -d "$RUNNER_TEMP/ffmpeg/ffmpeg" | tee /tmp/ffmpeg-deps
+          readelf -d "$GITHUB_WORKSPACE/ffmpeg-out/ffmpeg" | tee /tmp/ffmpeg-deps
           grep -q 'Shared library: \[libc.so.6\]' /tmp/ffmpeg-deps
           if grep -E 'NEEDED.*(libx264|libavcodec|libavformat|libavfilter|libavutil)' /tmp/ffmpeg-deps; then
             echo "Unexpected external codec library" >&2
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+          highest=$(readelf --version-info "$GITHUB_WORKSPACE/ffmpeg-out/ffmpeg" |
+            grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+          test -n "$highest"
+          echo "Highest required glibc version: $highest"
+          dpkg --compare-versions "$highest" le 2.35
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ffmpeg-${{ matrix.rid }}
-          path: ${{ runner.temp }}/ffmpeg/*
+          path: ffmpeg-out/*
           if-no-files-found: error
   test-windows:
     runs-on: windows-latest
@@ -76,8 +88,10 @@ jobs:
       matrix:
         rid: [win-x64, win-x86]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ffmpeg-${{ matrix.rid }}
           path: ffmpeg

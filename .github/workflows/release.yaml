@@ -10,6 +10,7 @@ on:
       - '.github/workflows/ffmpeg-build.yml'
       - 'scripts/**'
       - 'V380Decoder.csproj'
+      - 'Dockerfile'
   workflow_dispatch:
     inputs:
       version:
@@ -35,15 +36,15 @@ jobs:
       matrix:
         include:
           - rid: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-26.04
             use_trim: true
             
           - rid: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-26.04
             use_trim: true
             
           - rid: linux-arm
-            os: ubuntu-latest
+            os: ubuntu-26.04
             use_trim: true
           
           - rid: win-x64
@@ -56,10 +57,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
           
@@ -94,7 +97,7 @@ jobs:
         shell: bash
         
       - name: Download bundled FFmpeg
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ffmpeg-${{ matrix.rid }}
           path: ./ffmpeg-bundle
@@ -140,7 +143,7 @@ jobs:
 
       - name: Upload Linux
         if: startsWith(matrix.rid, 'linux-')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.rid }}
           path: |
@@ -150,7 +153,7 @@ jobs:
 
       - name: Upload FFmpeg corresponding source
         if: matrix.rid == 'linux-x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ffmpeg-sources
           path: |
@@ -160,7 +163,7 @@ jobs:
 
       - name: Upload Windows
         if: startsWith(matrix.rid, 'win-')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.rid }}
           path: |
@@ -172,16 +175,18 @@ jobs:
     name: Create Release
     if: github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ./artifacts
           pattern: "{linux-*,win-*,ffmpeg-sources}"
@@ -239,7 +244,7 @@ jobs:
           EOF
         
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}

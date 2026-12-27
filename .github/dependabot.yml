@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Preserve the Linux release ABI and stay on .NET 10 LTS.
+      - dependency-name: ubuntu
+        versions: [">= 24.04"]
+      - dependency-name: mcr.microsoft.com/dotnet/sdk
+        update-types: ["version-update:semver-major"]
+      - dependency-name: mcr.microsoft.com/dotnet/aspnet
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: nuget
+    directory: /tests/V380Decoder.Tests
+    schedule:
+      interval: weekly
+    groups:
+      test-stack:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /tests/monitoring
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /tests/monitoring
+    schedule:
+      interval: weekly

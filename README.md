@@ -361,7 +361,7 @@ Responses are not cacheable. Credentials, tickets, AES keys and exception text a
 The flat JSON schema (`schema_version: 1`) includes camera identity, last successful connection information,
 connection attempts, protocol errors, validated transport fragments, media statistics and RTSP subscribers.
 It is intended for a single poll with dependent Zabbix items.
-For installation and configuration, see [Zabbix 7.4 monitoring](monitoring/README.md).
+For installation and configuration, see [Zabbix 7.4 / 8.0 monitoring](monitoring/README.md).
 
 - `*_total` counters are process-local and survive reconnects, but reset on process restart.
   Reconnect attempts count each new attempt after the first (including deliberate quality changes).
@@ -556,12 +556,18 @@ sudo systemctl status v380decoder
 
 Build and run:
 ```bash
-docker build -t v380decoder .
+docker build --pull -t v380decoder .
 docker run -d --restart unless-stopped --network host v380decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-onvif --enable-api
 ```
 
-The Docker image includes FFmpeg, so H.264/H.265 snapshots and MJPEG work without an
-additional package installation.
+The .NET 10 SDK and ASP.NET runtime Docker images use Ubuntu 26.04.
+The image includes a pinned FFmpeg 9.1 maintenance-branch build and stable
+libx264 from the same source recipe used for portable releases. H.264/H.265
+snapshots and MJPEG work without additional packages. The first build takes
+longer because it compiles FFmpeg; subsequent builds reuse its build layer.
+Linux amd64, arm64 and arm/v7 images are covered by CI smoke tests.
+The bundled binary is intentionally limited to the media operations needed by
+V380Decoder; it is not a full general-purpose system FFmpeg.
 
 #### Safely update standalone Docker containers
 
@@ -581,9 +587,13 @@ Defaults: `V380_DIR=/opt/v380`, `V380_IMAGE=v380decoder:latest`,
 `V380_EXPECTED_REPOSITORY=PyanSofyan/V380Decoder` (override for a trusted fork).
 The working tree must be clean and on `main` with the expected GitHub origin.
 The script fast-forwards to the fetched upstream commit, builds an image
-without changing the destination tag, then recreates containers by immutable
+without changing the destination tag (with Docker `--pull` to refresh base
+images), then recreates containers by immutable
 image ID. Both Docker CLI and API use the same local Unix socket. It does not
 publish the new tag until startup checks succeed.
+Use `--apply --refresh-dependencies` to additionally bypass cached layers
+when rebuilding packages and the native FFmpeg toolchain. This takes longer
+but leaves the existing rollback behavior unchanged.
 
 Supported settings include command/entrypoint, environment, restart policy,
 fixed published ports, bind mounts, named and anonymous volumes, and local
@@ -650,11 +660,20 @@ and the exact build script; each platform archive includes third-party notices
 and compiler/build information. FFmpeg runs as a separate process, rather
 than being linked into V380Decoder.
 
-Linux builds use the system glibc (built on Ubuntu 22.04) and do not bundle
-the C library. Alpine/musl-only systems need a compatible system FFmpeg.
-Docker builds from the Dockerfile install the distro FFmpeg package; anyone
-redistributing a prebuilt Docker image must also account for the licenses
-and corresponding sources of the packages in that image.
+Linux FFmpeg builds use the system glibc and do not bundle the C library.
+The Ubuntu 22.04 compiler container intentionally preserves compatibility
+with older glibc-based Linux hosts, while CI runners and the .NET Docker
+SDK/runtime are Ubuntu 26.04. Alpine/musl-only systems need a compatible
+system FFmpeg. Docker includes the same FFmpeg executable build recipe,
+license notices, build provenance and corresponding source archive in /app.
+Redistributors must also account for the licenses and corresponding sources
+of all other packages in the image.
+
+CI checks the production image, audits NuGet dependencies (including transitives),
+and reports high/critical image findings with Trivy. Docker image findings are
+report-only while upstream package fixes are tracked; the NuGet high/critical
+policy blocks the build. Dependabot proposes weekly dependency and action
+updates; external GitHub Actions are pinned to full commit SHAs.
 
 The PR workflow uses the same packaging steps as release builds, verifies both
 the archive and executable checksums, and smoke-tests the executable from the
