@@ -16,7 +16,7 @@ internal static class OnvifMedia
         : [new("Profile_1", "VideoEnc_1", "V380 Live", false),
            new("Profile_2", "VideoEnc_2", "V380 Sub", true)];
 
-    private static XElement E(XName name, object value) => new(T + name, value);
+    private static XElement E(string name, object value) => new(T + name, value);
     private static XElement Entity(XName name, string token, string display, int useCount, params object[] fields) =>
         new(name, new XAttribute("token", token), E("Name", display), E("UseCount", useCount), fields);
     private static XElement Resolution(string name, VideoStreamInfo info) => new(T + name, E("Width", info.Width), E("Height", info.Height));
