@@ -1,0 +1,289 @@
+import copy
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch, Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import recreate_v380 as r
+
+OLD = "sha256:" + "a" * 64
+NEW = "sha256:" + "b" * 64
+
+
+def container(name="cam", running=True, ident=None):
+    ident = ident or (name.encode().hex() * 64)[:64]
+    return {
+        "Id": ident, "Name": "/" + name, "Image": OLD, "RestartCount": 0,
+        "Config": {"Image": "test:old", "Hostname": ident[:12], "Cmd": ["--password", "private"],
+                   "Env": ["SECRET=private"], "Labels": {"test": "yes"}},
+        "HostConfig": {"NetworkMode": "default", "RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}},
+        "State": {"Status": "running" if running else "exited", "Running": running},
+        "Mounts": [],
+        "NetworkSettings": {"Networks": {"bridge": {"NetworkID": "bridge-id"}}},
+    }
+
+
+class FakeDocker:
+    def __init__(self, *objects, fail=None):
+        self.objects = {o["Id"]: copy.deepcopy(o) for o in objects}
+        self.fail = fail
+        self.actions = []
+        self.new_count = 0
+
+    def network(self, name):
+        return {"Id": name if name.endswith("-id") else name + "-id",
+                "Scope": "local", "Driver": "host" if name.startswith("host") else "bridge"}
+
+    def containers(self):
+        return [{"Id": c["Id"], "ImageID": c["Image"]} for c in self.objects.values()]
+
+    def find(self, key):
+        return next((copy.deepcopy(o) for o in self.objects.values()
+                     if key in (o["Id"], r.name_of(o))), None)
+
+    def inspect(self, key):
+        obj = self.find(key)
+        if obj is None:
+            raise r.DockerError("GET", 404)
+        return obj
+
+    def policy(self, key, policy):
+        self.objects[key]["HostConfig"]["RestartPolicy"] = copy.deepcopy(policy)
+        self.actions.append(("policy", key))
+
+    def stop(self, key, timeout):
+        self.objects[key]["State"].update(Status="exited", Running=False)
+        self.actions.append(("stop", key))
+
+    def rename(self, key, name):
+        self.objects[key]["Name"] = "/" + name
+        self.actions.append(("rename", key))
+        if self.fail == "rename-response" and name.startswith("v380backup-"):
+            raise r.RecreateError("Lost rename response")
+
+    def create(self, name, config):
+        self.new_count += 1
+        ident = "new-" + str(self.new_count)
+        obj = container(name, False, ident)
+        obj["Config"] = {k: copy.deepcopy(v) for k, v in config.items()
+                         if k not in ("HostConfig", "NetworkingConfig")}
+        obj["Image"] = config["Image"]
+        obj["HostConfig"] = copy.deepcopy(config["HostConfig"])
+        self.objects[ident] = obj
+        self.actions.append(("create", ident))
+        if self.fail == "create-response":
+            raise r.RecreateError("Lost create response")
+        return ident
+
+    def start(self, key):
+        if self.fail == "second-start" and key == "new-2":
+            raise r.RecreateError("Start failed")
+        self.objects[key]["State"].update(Status="running", Running=True)
+        self.actions.append(("start", key))
+
+    def remove(self, key, force=False):
+        self.actions.append(("remove", key))
+        del self.objects[key]
+
+    def connect(self, network, key, endpoint):
+        self.actions.append(("connect", key))
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.original = container()
+        self.api = FakeDocker(self.original)
+
+    def build(self):
+        return r.build_config(self.original, NEW, "transaction", self.api)
+
+    def test_preserve_arguments_environment_labels_policy_and_original(self):
+        before = copy.deepcopy(self.original)
+        result, extras = self.build()
+        self.assertEqual(self.original, before)
+        self.assertEqual(result["Cmd"], before["Config"]["Cmd"])
+        self.assertEqual(result["Env"], before["Config"]["Env"])
+        self.assertEqual(result["Labels"]["test"], "yes")
+        self.assertEqual(result["Labels"][r.MARK], "transaction")
+        self.assertEqual(result["HostConfig"]["RestartPolicy"], before["HostConfig"]["RestartPolicy"])
+        self.assertEqual(result["Image"], NEW)
+        self.assertEqual(result["Hostname"], "")
+        self.assertEqual(extras, [])
+
+    def test_preserve_anonymous_implicit_and_explicit_volumes(self):
+        self.original["HostConfig"]["Mounts"] = [{"Type": "volume", "Target": "/explicit", "ReadOnly": True}]
+        self.original["HostConfig"]["Binds"] = ["/legacy", "named:/named:ro", "/host:/bind:rw"]
+        self.original["Mounts"] = [
+            {"Type": "volume", "Name": "one", "Destination": "/implicit", "RW": True},
+            {"Type": "volume", "Name": "two", "Destination": "/explicit", "RW": False},
+            {"Type": "volume", "Name": "three", "Destination": "/legacy", "RW": True},
+            {"Type": "volume", "Name": "named", "Destination": "/named", "RW": False},
+            {"Type": "bind", "Source": "/host", "Destination": "/bind", "RW": True},
+        ]
+        config, _ = self.build()
+        host = config["HostConfig"]
+        mounts = {m["Target"]: m for m in host["Mounts"]}
+        self.assertEqual([mounts[x]["Source"] for x in ("/implicit", "/explicit", "/legacy")],
+                         ["one", "two", "three"])
+        self.assertTrue(mounts["/explicit"]["ReadOnly"])
+        self.assertEqual(host["Binds"], ["named:/named:ro", "/host:/bind:rw"])
+
+    def test_custom_primary_and_extra_network(self):
+        self.original["HostConfig"]["NetworkMode"] = "primary-id"
+        self.original["NetworkSettings"]["Networks"] = {
+            "primary": {"NetworkID": "primary-id", "Aliases": ["camera", self.original["Id"][:12]]},
+            "secondary": {"NetworkID": "secondary-id", "Aliases": ["extra"], "GwPriority": 1}}
+        config, extra = self.build()
+        self.assertEqual(config["NetworkingConfig"]["EndpointsConfig"]["primary"]["Aliases"], ["camera"])
+        self.assertEqual(extra, [("secondary-id", {"Aliases": ["extra"], "GwPriority": 1})])
+
+    def test_reject_unsafe_host_settings(self):
+        for key, value in (("AutoRemove", True), ("PublishAllPorts", True), ("Links", ["x"]),
+                           ("VolumesFrom", ["a"]), ("NetworkMode", "container:x"),
+                           ("PidMode", "container:x"), ("PortBindings", {"80/tcp": [{"HostPort": "0"}]})):
+            with self.subTest(key=key):
+                self.original["HostConfig"] = container()["HostConfig"] | {key: value}
+                with self.assertRaises(r.RecreateError):
+                    self.build()
+
+    def test_reject_compose_swarm_and_static_ip(self):
+        for label in ("com.docker.compose.project", "com.docker.swarm.service.id"):
+            self.original["Config"]["Labels"] = {label: "managed"}
+            with self.assertRaises(r.RecreateError):
+                self.build()
+        self.original["Config"]["Labels"] = {}
+        self.original["NetworkSettings"]["Networks"]["bridge"]["IPAMConfig"] = {"IPv4Address": "10.1.1.2"}
+        with self.assertRaises(r.RecreateError):
+            self.build()
+
+    def test_reject_paused_or_restarting(self):
+        for state in ("paused", "restarting", "dead"):
+            self.original["State"]["Status"] = state
+            with self.assertRaises(r.RecreateError):
+                self.build()
+
+    def test_layout_mismatch_is_rejected(self):
+        after = copy.deepcopy(self.original)
+        self.original["Mounts"] = [{"Type": "volume", "Name": "existing", "Destination": "/data"}]
+        with self.assertRaises(r.RecreateError):
+            r.verify_layout(self.original, after, self.api)
+
+
+class TransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.a, self.b = container("a"), container("b")
+        self.publish = Mock()
+
+    def assert_restored(self, api):
+        for original in (self.a, self.b):
+            actual = api.inspect(r.name_of(original))
+            self.assertEqual(actual["Id"], original["Id"])
+            self.assertEqual(actual["State"]["Running"], original["State"]["Running"])
+            self.assertEqual(r.restart_policy(actual), r.restart_policy(original))
+        self.assertEqual(set(api.objects), {self.a["Id"], self.b["Id"]})
+        self.publish.assert_not_called()
+
+    def test_second_start_failure_rolls_back_both(self):
+        api = FakeDocker(self.a, self.b, fail="second-start")
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.assert_restored(api)
+
+    def test_lost_rename_response_rolls_back(self):
+        api = FakeDocker(self.a, self.b, fail="rename-response")
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.assert_restored(api)
+
+    def test_lost_create_response_rolls_back(self):
+        api = FakeDocker(self.a, self.b, fail="create-response")
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.assert_restored(api)
+
+    def test_unrelated_occupant_is_never_removed(self):
+        api = FakeDocker(self.a, container("other"))
+        # Simulate another administrator taking the original name.
+        api.rename(self.a["Id"], "backup")
+        api.rename(container("other")["Id"], "a")
+        with self.assertRaises(r.RecreateError):
+            r.rollback_one(api, self.a, "backup", "token")
+        self.assertEqual(api.inspect("a")["Id"], container("other")["Id"])
+        self.assertEqual(api.inspect("backup")["Id"], self.a["Id"])
+
+    def test_running_stopped_and_backups(self):
+        self.b["State"].update(Status="exited", Running=False)
+        api = FakeDocker(self.a, self.b)
+        r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.publish.assert_called_once()
+        self.assertTrue(api.inspect("a")["State"]["Running"])
+        self.assertFalse(api.inspect("b")["State"]["Running"])
+        for original in (self.a, self.b):
+            saved = api.inspect(original["Id"])
+            self.assertFalse(saved["State"]["Running"])
+            self.assertEqual(r.restart_policy(saved)["Name"], "no")
+            self.assertTrue(r.BACKUP.match(r.name_of(saved)))
+
+    def test_cleanup_is_explicit(self):
+        api = FakeDocker(self.a, self.b)
+        r.recreate(api, [self.a, self.b], NEW, 0, self.publish, remove_backups=True)
+        self.assertEqual(set(api.objects), {"new-1", "new-2"})
+
+    def test_preflight_validates_all_before_mutation(self):
+        self.b["HostConfig"]["AutoRemove"] = True
+        api = FakeDocker(self.a, self.b)
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.assertEqual(api.actions, [])
+
+    def test_selection_is_exact_and_excludes_backups(self):
+        unrelated = container("unrelated")
+        unrelated["Image"] = NEW
+        backup = container("v380backup-0123456789abcdef-a")
+        api = FakeDocker(self.a, self.b, unrelated, backup)
+        image, selected = r.snapshot(api, "a")
+        self.assertEqual(image, OLD)
+        self.assertEqual([r.name_of(x) for x in selected], ["a", "b"])
+        with self.assertRaises(r.RecreateError):
+            r.snapshot(api, r.name_of(backup))
+
+    def test_health_and_restart_failures(self):
+        for updated in ({"RestartCount": 1}, {"State": {"Running": True, "Health": {"Status": "starting"}}},
+                        {"State": {"Running": True, "Health": {"Status": "unhealthy"}}},
+                        {"State": {"Running": False}}):
+            api = FakeDocker(dict(self.a, **updated))
+            with self.assertRaises(r.RecreateError):
+                r.wait_running(api, self.a["Id"], 0)
+
+    def test_tag_publication_failure_rolls_back(self):
+        api = FakeDocker(self.a, self.b)
+        publish = Mock(side_effect=r.RecreateError("Cannot publish tag"))
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, [self.a, self.b], NEW, 0, publish)
+        publish.assert_called_once()
+        self.assert_restored(api)
+
+    def test_default_dry_run_never_builds_or_mutates(self):
+        api = FakeDocker(self.a, self.b)
+        git = Mock()
+        with patch.object(r, "docker_socket", return_value="/var/run/docker.sock"), \
+             patch.object(r, "DockerAPI", return_value=api), \
+             patch.object(r, "source_check", return_value=git), \
+             patch.dict(r.os.environ, {"V380_REFERENCE": "a"}), \
+             patch.object(sys, "argv", ["recreate_v380.py"]), \
+             patch.object(r, "apply") as apply:
+            r.main()
+        apply.assert_not_called()
+        git.assert_not_called()
+        self.assertEqual(api.actions, [])
+
+    def test_context_overrides_host_and_no_remote_fallback(self):
+        with patch.object(r, "command", return_value="ssh://example.invalid") as cmd:
+            with self.assertRaises(r.RecreateError):
+                r.docker_socket({"DOCKER_CONTEXT": "explicit", "DOCKER_HOST": "unix:///var/run/docker.sock"})
+            self.assertIn("explicit", cmd.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
