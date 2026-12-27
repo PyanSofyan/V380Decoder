@@ -47,8 +47,18 @@ if (args.Length > 0)
     int httpPort = ArgParser.GetArg(args, "--http-port", 8080);
     bool secure = ArgParser.GetArg(args, "--secure", false);
     bool debug = ArgParser.GetArg(args, "--debug", false);
-    string onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
-    string advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
+    string onvifUrl, advertisedRtspUrl;
+    try
+    {
+        onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
+        advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 1;
+        return;
+    }
 
     if (source.Equals("lan", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(ip))
     {

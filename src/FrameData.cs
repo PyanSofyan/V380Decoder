@@ -8,6 +8,7 @@ namespace V380Decoder.src
         public ushort FrameRate;
         public ulong Timestamp;
         public VideoCodec Codec = VideoCodec.H264;
+        public int Width, Height;
         public byte[] Payload;
         public bool IsKeyframe => RawType is 0x00 or 0x28;
     }

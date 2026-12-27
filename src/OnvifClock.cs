@@ -14,7 +14,7 @@ internal sealed class OnvifClock
     private bool daylight;
     internal DateTimeOffset UtcNow
     {
-        get { lock (gate) return manualUtc?.Add(Stopwatch.GetElapsedTime(changed)) ?? DateTimeOffset.UtcNow; }
+        get { lock (gate) return manualUtc is { } time ? time.Add(TimeSpan.FromTicks(Math.Min(Stopwatch.GetElapsedTime(changed).Ticks, DateTimeOffset.MaxValue.Ticks - time.Ticks))) : DateTimeOffset.UtcNow; }
     }
 
     internal string Set(OnvifSoap request)
@@ -26,7 +26,7 @@ internal sealed class OnvifClock
         DateTimeOffset? utc = null;
         if (mode == "Manual")
         {
-            var dt = request.Operation.Elements().FirstOrDefault(e => e.Name.LocalName == "UTCDateTime");
+            var dt = request.Operation.Element((XNamespace)OnvifSoap.Device + "UTCDateTime");
             int Value(string parent, string name) => (int?)dt?.Element(t + parent)?.Element(t + name) ?? throw new FormatException();
             try { utc = new DateTimeOffset(Value("Date", "Year"), Value("Date", "Month"), Value("Date", "Day"),
                 Value("Time", "Hour"), Value("Time", "Minute"), Value("Time", "Second"), TimeSpan.Zero); }
@@ -38,7 +38,7 @@ internal sealed class OnvifClock
             manualUtc = utc;
             changed = Stopwatch.GetTimestamp();
             daylight = dst is "true" or "1";
-            zone = request.Operation.Elements().FirstOrDefault(e => e.Name.LocalName == "TimeZone")?.Element(t + "TZ")?.Value ?? zone;
+            zone = request.Operation.Element((XNamespace)OnvifSoap.Device + "TimeZone")?.Element(t + "TZ")?.Value ?? zone;
         }
         return null;
     }

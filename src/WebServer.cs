@@ -25,6 +25,7 @@ namespace V380Decoder.src
         private readonly string password;
         private WebApplication app;
         private readonly DigestAuthentication onvifDigest = new();
+        private readonly AuthenticationReplayCache onvifReplay = new();
         private readonly OnvifClock onvifClock = new();
         private readonly string advertisedHttpUrl, advertisedRtspUrl;
         internal int BoundPort => new Uri(app.Urls.First()).Port;
@@ -198,9 +199,28 @@ namespace V380Decoder.src
 
         internal async Task HandleOnvif(HttpContext ctx)
         {
-            string body;
-            using (var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8))
-                body = await reader.ReadToEndAsync();
+            const int maximum = OnvifSoap.MaximumRequestBytes;
+            if (ctx.Request.ContentLength > maximum)
+            {
+                ctx.Response.StatusCode = 413;
+                return;
+            }
+            using var data = new MemoryStream();
+            byte[] buffer = new byte[8192];
+            while (true)
+            {
+                int read = await ctx.Request.Body.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, maximum + 1 - (int)data.Length)), ctx.RequestAborted);
+                if (read == 0) break;
+                data.Write(buffer, 0, read);
+                if (data.Length > maximum)
+                {
+                    ctx.Response.StatusCode = 413;
+                    return;
+                }
+            }
+            data.Position = 0;
+            using var reader = new StreamReader(data, Encoding.UTF8);
+            string body = await reader.ReadToEndAsync(ctx.RequestAborted);
             OnvifSoap request;
             try { request = new OnvifSoap(body); }
             catch (XmlException)
@@ -212,6 +232,7 @@ namespace V380Decoder.src
                 return;
             }
             ctx.Items[OnvifClock.ContextKey] = onvifClock;
+            ctx.Items[OnvifSoap.ReplayKey] = onvifReplay;
             if (advertisedHttpUrl != null) ctx.Items[OnvifEndpoints.HttpKey] = advertisedHttpUrl;
             if (advertisedRtspUrl != null) ctx.Items[OnvifEndpoints.RtspKey] = advertisedRtspUrl;
             bool transportAuthenticated = false;
@@ -226,33 +247,30 @@ namespace V380Decoder.src
                 {
                     ctx.Response.StatusCode = 401;
                     ctx.Response.Headers.WWWAuthenticate = onvifDigest.Challenge();
-                    Console.Error.WriteLine($"[ONVIF] {request.Action} status=401 HTTP Digest challenge");
+                    Console.Error.WriteLine("[ONVIF] status=401 HTTP Digest challenge");
                     return;
                 }
             }
-            if (client != null && !client.StreamInfo.Known &&
-                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration")
+            ctx.Response.ContentType = request.EnvelopeNamespace == OnvifSoap.Soap11 ? "text/xml; charset=utf-8" : "application/soap+xml; charset=utf-8";
+            string response = OnvifHandler.Authorize(request, ctx, secure, username, password, transportAuthenticated);
+            if (response == null && client != null && !client.StreamInfo.Known &&
+                request.Namespace is OnvifSoap.Media1 or OnvifSoap.Media2 &&
+                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or "GetVideoEncoderConfigurationOptions" or "GetVideoSources" or "GetStreamUri")
             {
                 try { await client.VideoReady.WaitAsync(TimeSpan.FromSeconds(3), ctx.RequestAborted); }
                 catch (TimeoutException)
                 {
                     ctx.Response.StatusCode = 503;
-                    ctx.Response.ContentType = "application/soap+xml; charset=utf-8";
-                    await ctx.Response.WriteAsync(request.FormatResponse(OnvifSoap.Fault("ActionNotSupported", "Camera video format is not available yet; retry after the camera connects")));
-                    Console.Error.WriteLine($"[ONVIF] {request.Action} status=503 camera video format not available");
-                    return;
+                    response = OnvifSoap.Fault("ActionNotSupported", "Camera video format is not available yet; retry after the camera connects");
                 }
             }
-            string response = OnvifHandler.Handle(request.Action, body, ctx, client, httpPort, rtspPort,
-                secure, username, password, transportAuthenticated);
+            response ??= OnvifHandler.Dispatch(request, ctx, client, httpPort, rtspPort);
             response = request.FormatResponse(response);
-            ctx.Response.ContentType = request.EnvelopeNamespace == OnvifSoap.Soap11 ? "text/xml; charset=utf-8" : "application/soap+xml; charset=utf-8";
             if (ctx.Response.StatusCode >= 400)
-                Console.Error.WriteLine($"[ONVIF] {request.Action} status={ctx.Response.StatusCode} " +
-                    XDocument.Parse(response).Descendants().FirstOrDefault(e => e.Name.LocalName is "Text" or "faultstring")?.Value);
+                Console.Error.WriteLine($"[ONVIF] status={ctx.Response.StatusCode}");
             else if (request.Action is "GetServices" or "GetProfiles" or "GetStreamUri")
-                Console.Error.WriteLine($"[ONVIF] {request.Namespace}/{request.Action} status={ctx.Response.StatusCode}");
-            else LogUtils.debug($"[ONVIF] {request.Namespace}/{request.Action} status={ctx.Response.StatusCode}");
+                Console.Error.WriteLine($"[ONVIF] {request.Action} status={ctx.Response.StatusCode}");
+            else LogUtils.debug($"[ONVIF] status={ctx.Response.StatusCode}");
             await ctx.Response.WriteAsync(response);
         }
 

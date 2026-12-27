@@ -210,6 +210,41 @@ public class AudioPayloadDecoderTests
     }
 
     [Fact]
+    public void AudioMediaLimitAccepts256KiBAndRejectsLargerFrames()
+    {
+        const int mediaBytes = 256 * 1024;
+        var key = new byte[16];
+        var decoder = new AudioPayloadDecoder(key);
+        Assert.Equal(mediaBytes, AudioPayloadDecoder.MaxMediaBytes);
+        Assert.Equal(mediaBytes + 20, AudioPayloadDecoder.MaxFrameBytes);
+
+        var blocks = new byte[mediaBytes]; // valid mono IMA headers
+        byte[] frame = Frame(20, false, key, 1, blocks);
+        Assert.False(decoder.TryDecodeIma(frame, false, out _, out _, AudioOutputFormat.Native));
+        Assert.True(decoder.TryDecodeIma(WithId(frame, 2), false, out byte[] native, out _, AudioOutputFormat.Native));
+        Assert.Equal(blocks, native);
+        Assert.False(decoder.TryDecodeIma(Frame(20, false, key, 3, new byte[mediaBytes + 256]), false, out _, out _));
+        Assert.Equal(AudioDecodeStatus.InvalidLength, decoder.Status);
+
+        Assert.True(decoder.TryDecodeLegacy(new byte[mediaBytes + 16], false, AudioOutputFormat.Pcma, out byte[] legacy));
+        Assert.Equal(mediaBytes, legacy.Length);
+        Assert.False(decoder.TryDecodeLegacy(new byte[mediaBytes + 17], false, AudioOutputFormat.Pcma, out _));
+
+        var assembler = new V380Client.FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, decoder.Reset);
+        // Assemble at the exact limit in realistic <= 20,000-byte fragments.
+        const int fragmentSize = 16000;
+        ushort total = (ushort)((frame.Length + fragmentSize - 1) / fragmentSize);
+        for (ushort index = 0; index < total; index++)
+        {
+            int offset = index * fragmentSize;
+            byte[] fragment = frame[offset..Math.Min(offset + fragmentSize, frame.Length)];
+            bool complete = assembler.TryAppend(0x16, total, index, fragment, fragment.Length, out byte[] assembled);
+            Assert.Equal(index == total - 1, complete);
+            if (complete) Assert.Equal(frame, assembled);
+        }
+    }
+
+    [Fact]
     public void FragmentLossAndAbandonedFramesResetAudioConfirmation()
     {
         var key = new byte[16];

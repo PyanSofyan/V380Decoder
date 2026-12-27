@@ -66,9 +66,11 @@ public class RtspNvrCompatibilityTests
     }
 
     [Theory]
-    [InlineData(VideoCodec.H264, 96)]
-    [InlineData(VideoCodec.H265, 97)]
-    public async Task NegotiatesUdpAndSendsRawRtpWithoutUnrequestedAudio(VideoCodec codec, int payloadType)
+    [InlineData(VideoCodec.H264, 96, RtspAudioCodec.Pcma)]
+    [InlineData(VideoCodec.H265, 97, RtspAudioCodec.Pcma)]
+    [InlineData(VideoCodec.H264, 96, RtspAudioCodec.Pcmu)]
+    [InlineData(VideoCodec.H265, 97, RtspAudioCodec.L16)]
+    public async Task NegotiatesUdpAndSendsRawRtpWithoutUnrequestedAudio(VideoCodec codec, int payloadType, RtspAudioCodec audioCodec)
     {
         using var video = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         using var rtcp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
@@ -77,7 +79,7 @@ public class RtspNvrCompatibilityTests
         using var receiver = new TcpClient();
         await receiver.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         using var sender = await listener.AcceptTcpClientAsync();
-        var server = new RtspServer(0, false, "", "");
+        var server = new RtspServer(0, false, "", "", audioCodec);
         var session = new RtspSession(1, sender, server);
         session.Start();
         try
@@ -96,16 +98,16 @@ public class RtspNvrCompatibilityTests
             Assert.Equal(payloadType, datagram.Buffer[1] & 0x7F);
             Assert.Equal(nal, datagram.Buffer[12..]);
             Assert.Equal(15 - (codec == VideoCodec.H264 ? 1 : 0), datagram.Buffer.Length);
-            session.PushAudio(new FrameData { Payload = new byte[160] });
+            session.PushAudio(new FrameData { Payload = new byte[160 * RtspAudio.BytesPerSample(audioCodec)] });
             string options = await Request(stream, "OPTIONS rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n");
             Assert.StartsWith("RTSP/1.0 200", options); // no unsolicited interleaved audio before this response
             using var audio = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
             using var audioControl = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
             await Request(stream, $"SETUP rtsp://localhost/live/trackID=1 RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP;unicast;client_port={((IPEndPoint)audio.Client.LocalEndPoint).Port}-{((IPEndPoint)audioControl.Client.LocalEndPoint).Port}\r\n\r\n");
-            session.PushAudio(new FrameData { Payload = Enumerable.Repeat((byte)0xD5, 160).ToArray() });
+            session.PushAudio(new FrameData { Payload = Enumerable.Repeat((byte)0xD5, 160 * RtspAudio.BytesPerSample(audioCodec)).ToArray() });
             var sound = await audio.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(3));
-            Assert.Equal(8, sound.Buffer[1] & 0x7F);
-            Assert.Equal(172, sound.Buffer.Length);
+            Assert.Equal(RtspAudio.PayloadType(audioCodec), sound.Buffer[1] & 0x7F);
+            Assert.Equal(12 + 160 * RtspAudio.BytesPerSample(audioCodec), sound.Buffer.Length);
             Assert.All(sound.Buffer[12..], b => Assert.Equal(0xD5, b));
         }
         finally { session.Close(); server.Dispose(); }

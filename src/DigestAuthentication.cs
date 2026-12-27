@@ -9,6 +9,7 @@ internal sealed class DigestAuthentication
 {
     internal const string Realm = "V380Decoder";
     private readonly byte[] secret = RandomNumberGenerator.GetBytes(32);
+    private readonly AuthenticationReplayCache replay = new();
 
     public string Challenge()
     {
@@ -22,7 +23,7 @@ internal sealed class DigestAuthentication
 
     public bool Verify(string header, string method, string target, string username, string password)
     {
-        if (!header.StartsWith("Digest ", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.IsNullOrEmpty(header) || header.Length > 8192 || !header.StartsWith("Digest ", StringComparison.OrdinalIgnoreCase)) return false;
         var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match match in Regex.Matches(header[7..], "([a-zA-Z0-9_-]+)\\s*=\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|([^,\\s]+))"))
         {
@@ -36,14 +37,25 @@ internal sealed class DigestAuthentication
         string ha1 = Hash($"{username}:{Realm}:{password}");
         string ha2 = Hash($"{method}:{target}");
         string expected;
-        if (Get("qop") == "") expected = Hash($"{ha1}:{Get("nonce")}:{ha2}");
+        string replayKey;
+        if (Get("qop") == "")
+        {
+            // Legacy RTSP/ONVIF clients omit qop. Require a fresh challenge
+            // when the same method/URI response is reused.
+            if (Get("nc") != "" || Get("cnonce") != "") return false;
+            expected = Hash($"{ha1}:{Get("nonce")}:{ha2}");
+            replayKey = Get("nonce") + ":" + expected;
+        }
         else
         {
             if (Get("qop") != "auth" || Get("cnonce") == "" || Get("nc").Length != 8 ||
                 !uint.TryParse(Get("nc"), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint count) || count == 0) return false;
             expected = Hash($"{ha1}:{Get("nonce")}:{Get("nc")}:{Get("cnonce")}:auth:{ha2}");
+            // Normalize nonce-count to avoid case variants of the same count.
+            replayKey = Get("nonce") + ":" + Get("cnonce") + ":" + count.ToString(CultureInfo.InvariantCulture);
         }
-        return Equal(expected, Get("response").ToLowerInvariant());
+        return Equal(expected, Get("response").ToLowerInvariant()) &&
+            replay.TryUse(replayKey, TimeSpan.FromMinutes(5));
     }
 
     private bool ValidNonce(string nonce)
@@ -62,7 +74,7 @@ internal sealed class DigestAuthentication
 
     internal static bool VerifyBasic(string header, string username, string password)
     {
-        if (!header.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.IsNullOrEmpty(header) || header.Length > 8192 || !header.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)) return false;
         try { return Equal(Encoding.UTF8.GetString(Convert.FromBase64String(header[6..].Trim())), username + ":" + password); }
         catch (FormatException) { return false; }
     }

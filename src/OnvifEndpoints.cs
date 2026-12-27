@@ -14,7 +14,7 @@ internal static class OnvifEndpoints
     public static string Validate(string value, params string[] schemes)
     {
         if (string.IsNullOrEmpty(value)) return null;
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !schemes.Contains(uri.Scheme) || uri.UserInfo != "" ||
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !schemes.Contains(uri.Scheme) || string.IsNullOrEmpty(uri.Host) || uri.UserInfo != "" ||
             uri.Query != "" || uri.Fragment != "") throw new ArgumentException("Invalid advertised endpoint URL");
         return uri.AbsoluteUri.TrimEnd('/');
     }

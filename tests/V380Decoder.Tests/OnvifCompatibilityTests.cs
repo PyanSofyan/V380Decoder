@@ -17,13 +17,14 @@ public class OnvifCompatibilityTests
         new XElement((XNamespace)version + "Envelope", header == null ? null : new XElement((XNamespace)version + "Header", header),
             new XElement((XNamespace)version + "Body", new XElement((XNamespace)ns + action, fields))).ToString();
 
-    internal static string Digest(string challenge, string method, string target, string username = "admin", string password = "test")
+    internal static string Digest(string challenge, string method, string target, string username = "admin", string password = "test", int count = 1)
     {
         string Field(string name) => Regex.Match(challenge, name + "=\"([^\"]+)\"").Groups[1].Value;
         string H(string value) => Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
         string realm = Field("realm"), nonce = Field("nonce");
-        string response = H($"{H(username + ":" + realm + ":" + password)}:{nonce}:00000001:clientnonce:auth:{H(method + ":" + target)}");
-        return $"Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{target}\", algorithm=MD5, qop=auth, nc=00000001, cnonce=\"clientnonce\", response=\"{response}\"";
+        string nc = count.ToString("x8");
+        string response = H($"{H(username + ":" + realm + ":" + password)}:{nonce}:{nc}:clientnonce:auth:{H(method + ":" + target)}");
+        return $"Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{target}\", algorithm=MD5, qop=auth, nc={nc}, cnonce=\"clientnonce\", response=\"{response}\"";
     }
 
     private static XElement Token(string username, string password, bool invalid = false, DateTimeOffset? now = null)
@@ -316,9 +317,17 @@ public class OnvifCompatibilityTests
             Assert.Contains("VideoEncoderConfiguration", await response.Content.ReadAsStringAsync());
             using var wss = await http.PostAsync("/onvif/media_service", new StringContent(Soap("GetProfiles", OnvifSoap.Media1, header: Token("admin", "test")), Encoding.UTF8, "application/soap+xml"));
             Assert.Equal(HttpStatusCode.OK, wss.StatusCode);
+            using var replayed = await http.PostAsync("/onvif/media_service", new StringContent(Soap("GetProfiles", OnvifSoap.Media1, header: Token("admin", "test")), Encoding.UTF8, "application/soap+xml"));
+            Assert.Equal(HttpStatusCode.BadRequest, replayed.StatusCode);
+            Assert.Contains("Replayed UsernameToken", await replayed.Content.ReadAsStringAsync());
+            using var replayedDigest = new HttpRequestMessage(HttpMethod.Post, "/onvif/media_service")
+            { Content = new StringContent(xml, Encoding.UTF8, "application/soap+xml") };
+            replayedDigest.Headers.TryAddWithoutValidation("Authorization", Digest(challenge, "POST", "/onvif/media_service"));
+            using var digestRejected = await http.SendAsync(replayedDigest);
+            Assert.Equal(HttpStatusCode.Unauthorized, digestRejected.StatusCode);
             using var both = new HttpRequestMessage(HttpMethod.Post, "/onvif/media_service")
             { Content = new StringContent(Soap("GetProfiles", OnvifSoap.Media1, header: Token("admin", "test", true)), Encoding.UTF8, "application/soap+xml") };
-            both.Headers.TryAddWithoutValidation("Authorization", Digest(challenge, "POST", "/onvif/media_service"));
+            both.Headers.TryAddWithoutValidation("Authorization", Digest(challenge, "POST", "/onvif/media_service", count: 2));
             using var rejected = await http.SendAsync(both);
             Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
             Assert.Contains("NotAuthorized", await rejected.Content.ReadAsStringAsync());
@@ -334,6 +343,51 @@ public class OnvifCompatibilityTests
             Assert.Equal(HttpStatusCode.OK, apiResponse.StatusCode);
         }
         finally { server.Stop(); }
+    }
+
+    [Fact]
+    public void DigestReplayProtectionRetainsNewNonceCounts()
+    {
+        var auth = new DigestAuthentication();
+        string challenge = auth.Challenge();
+        const string target = "/onvif/device_service";
+        string first = Digest(challenge, "POST", target);
+        Assert.False(auth.Verify(first, "POST", target, "admin", "wrong"));
+        Assert.True(auth.Verify(first, "POST", target, "admin", "test"));
+        Assert.False(auth.Verify(first, "POST", target, "admin", "test"));
+        Assert.True(auth.Verify(Digest(challenge, "POST", target, count: 2), "POST", target, "admin", "test"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OversizeSoapBodyIsRejectedWithOrWithoutContentLength(bool knownLength)
+    {
+        var ctx = Context();
+        ctx.Request.Body = new MemoryStream(new byte[OnvifSoap.MaximumRequestBytes + 1]);
+        if (knownLength) ctx.Request.ContentLength = ctx.Request.Body.Length;
+        ctx.Response.Body = new MemoryStream();
+        var server = new WebServer(0, 8554, null, false, true, false, true, "admin", "test");
+        await server.HandleOnvif(ctx);
+        Assert.Equal(413, ctx.Response.StatusCode);
+    }
+
+    [Fact]
+    public void AnOperationCannotUseAnUnrelatedServiceNamespace()
+    {
+        var ctx = Context();
+        string response = OnvifHandler.Handle("", Soap("GetHostname", OnvifSoap.Media1), ctx, null, 8081, 8554);
+        Assert.Equal(400, ctx.Response.StatusCode);
+        Assert.Contains("ActionNotSupported", response);
+    }
+
+    [Fact]
+    public void UnsupportedPtzMoveDoesNotReportSuccess()
+    {
+        var ctx = Context();
+        string response = OnvifHandler.Handle("", Soap("AbsoluteMove", OnvifSoap.Ptz), ctx, null, 8081, 8554);
+        Assert.Equal(400, ctx.Response.StatusCode);
+        Assert.Contains("ActionNotSupported", response);
     }
 
     private static DefaultHttpContext Context()

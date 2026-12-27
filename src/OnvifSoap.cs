@@ -10,10 +10,14 @@ internal sealed class OnvifSoap
 {
     internal const string Soap12 = "http://www.w3.org/2003/05/soap-envelope";
     internal const string Soap11 = "http://schemas.xmlsoap.org/soap/envelope/";
+    internal const string ReplayKey = "V380.OnvifReplay";
+    internal const int MaximumRequestBytes = 1024 * 1024;
     internal const string Schema = "http://www.onvif.org/ver10/schema";
     internal const string Device = "http://www.onvif.org/ver10/device/wsdl";
     internal const string Media1 = "http://www.onvif.org/ver10/media/wsdl";
     internal const string Media2 = "http://www.onvif.org/ver20/media/wsdl";
+    internal const string Ptz = "http://www.onvif.org/ver20/ptz/wsdl";
+    internal const string Imaging = "http://www.onvif.org/ver20/imaging/wsdl";
     internal const string Wsse = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
     internal const string Wsu = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
     public XDocument Document { get; }
@@ -29,7 +33,7 @@ internal sealed class OnvifSoap
     public OnvifSoap(string xml)
     {
         using var reader = XmlReader.Create(new StringReader(xml), new XmlReaderSettings
-        { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1024 * 1024 });
+        { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaximumRequestBytes });
         Document = XDocument.Load(reader);
         EnvelopeNamespace = Document.Root?.Name.Namespace ?? XNamespace.None;
         if (Document.Root?.Name.LocalName != "Envelope" || (EnvelopeNamespace != Soap11 && EnvelopeNamespace != Soap12))
@@ -42,9 +46,9 @@ internal sealed class OnvifSoap
         Operation = operations[0];
     }
 
-    public string Parameter(string name) => Operation.Elements().FirstOrDefault(e => e.Name.LocalName == name)?.Value;
+    public string Parameter(string name) => Operation.Element((XNamespace)Namespace + name)?.Value;
 
-    public string ValidateUsernameToken(string username, string password, DateTimeOffset? utcNow = null)
+    public string ValidateUsernameToken(string username, string password, DateTimeOffset? utcNow = null, AuthenticationReplayCache replay = null)
     {
         XNamespace ws = Wsse, util = Wsu;
         var token = UsernameToken;
@@ -62,9 +66,15 @@ internal sealed class OnvifSoap
                 ((utcNow ?? DateTimeOffset.UtcNow) - time).Duration() > TimeSpan.FromMinutes(5)) return "UsernameToken time outside allowed window";
             try
             {
-                byte[] bytes = [..Convert.FromBase64String(nonce), ..Encoding.UTF8.GetBytes(created), ..Encoding.UTF8.GetBytes(password)];
+                byte[] nonceBytes = Convert.FromBase64String(nonce);
+                if (nonceBytes.Length == 0 || nonceBytes.Length > 256) return "Invalid Nonce";
+                byte[] bytes = [..nonceBytes, ..Encoding.UTF8.GetBytes(created), ..Encoding.UTF8.GetBytes(password)];
                 byte[] expected = SHA1.HashData(bytes);
-                return CryptographicOperations.FixedTimeEquals(expected, Convert.FromBase64String(supplied.Value.Trim())) ? null : "Invalid password digest";
+                if (!CryptographicOperations.FixedTimeEquals(expected, Convert.FromBase64String(supplied.Value.Trim())))
+                    return "Invalid password digest";
+                if (replay != null && !replay.TryUse(Convert.ToBase64String(nonceBytes), TimeSpan.FromMinutes(10)))
+                    return "Replayed UsernameToken";
+                return null;
             }
             catch (FormatException) { return "Invalid UsernameToken encoding"; }
         }
@@ -96,7 +106,8 @@ internal sealed class OnvifSoap
                 element.Name = EnvelopeNamespace + element.Name.LocalName;
             doc.Root.SetAttributeValue(XNamespace.Xmlns + "s", Soap11);
         }
-        var addressing = Header?.Elements().FirstOrDefault(e => e.Name.LocalName == "MessageID");
+        var addressing = Header?.Elements().FirstOrDefault(e => e.Name.LocalName == "MessageID" &&
+            e.Name.NamespaceName is "http://schemas.xmlsoap.org/ws/2004/08/addressing" or "http://www.w3.org/2005/08/addressing");
         if (addressing != null)
         {
             XNamespace ns = addressing.Name.Namespace;

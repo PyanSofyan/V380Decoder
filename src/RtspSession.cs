@@ -19,7 +19,7 @@ namespace V380Decoder.src
         private int closed;
         private readonly DigestAuthentication digest = new();
         private UdpTransport videoUdp, audioUdp;
-        internal bool CompatibilityVideo { get; private set; }
+        internal volatile bool CompatibilityVideo;
 
         // interleaved channels negotiated in SETUP
         private byte videoCh = 0, audioCh = 2;
@@ -39,6 +39,7 @@ namespace V380Decoder.src
             this.id = id; this.tcp = tcp; this.server = server;
             this.secure = secure;
             this.authenticated = !secure; // if not secure, auto-authenticate
+            tcp.SendTimeout = 3000;
             ns = tcp.GetStream();
         }
 
@@ -127,7 +128,8 @@ namespace V380Decoder.src
             {
                 Destination = new IPEndPoint(remote, port);
                 Rtp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
-                Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); }
+                catch { Rtp.Dispose(); throw; }
             }
             public void Dispose() { Rtp.Dispose(); Rtcp.Dispose(); }
         }
@@ -139,6 +141,7 @@ namespace V380Decoder.src
 
             string method = lines[0].Split(' ')[0];
             string url = lines[0].Split(' ').ElementAtOrDefault(1) ?? "";
+            string publicUrl = WithoutUserInfo(url);
             string cseq = lines.FirstOrDefault(l => l.StartsWith("CSeq:", StringComparison.OrdinalIgnoreCase))
                                   ?.Split(':', 2)[1].Trim() ?? "0";
             string transport = lines.FirstOrDefault(l => l.StartsWith("Transport:", StringComparison.OrdinalIgnoreCase)) ?? "";
@@ -183,19 +186,28 @@ namespace V380Decoder.src
                         }
                         byte[] body = Encoding.ASCII.GetBytes(sdp);
                         Send($"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n" +
-                             $"Content-Type: application/sdp\r\nContent-Base: {url.TrimEnd('/')}/\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
+                             $"Content-Type: application/sdp\r\nContent-Base: {publicUrl.TrimEnd('/')}/\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
                         break;
                     }
 
                 case "SETUP":
                     {
-                        bool isAudio = url.Contains("trackID=1");
-                        bool tcpTransport = transport.Contains("RTP/AVP/TCP", StringComparison.OrdinalIgnoreCase);
+                        string track = Uri.TryCreate(url, UriKind.Absolute, out var trackUri) ? trackUri.AbsolutePath.Split('/').Last() : "";
+                        if (track is not ("trackID=0" or "trackID=1"))
+                        { Send($"RTSP/1.0 404 Not Found\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                        bool isAudio = track == "trackID=1";
+                        string protocol = transport.Split(':', 2).ElementAtOrDefault(1)?.Trim().Split(';')[0].Trim().ToUpperInvariant();
+                        bool tcpTransport = protocol == "RTP/AVP/TCP";
                         if (tcpTransport)
                         {
                             byte ch = (byte)(isAudio ? 2 : 0);
-                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"interleaved=(\d+)-(\d+)");
-                            if (match.Success && (!byte.TryParse(match.Groups[1].Value, out ch) || ch > 254))
+                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"(?:^|;)\s*interleaved=(\d+)-(\d+)(?:;|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            if (transport.Contains("multicast", StringComparison.OrdinalIgnoreCase) ||
+                                (transport.Contains("interleaved=", StringComparison.OrdinalIgnoreCase) &&
+                                    (!match.Success || !byte.TryParse(match.Groups[1].Value, out ch) || ch > 254 ||
+                                        !byte.TryParse(match.Groups[2].Value, out byte controlCh) || controlCh != ch + 1)) ||
+                                (isAudio ? videoSetup && videoUdp == null && Math.Abs(ch - videoCh) <= 1 :
+                                    audioSetup && audioUdp == null && Math.Abs(ch - audioCh) <= 1))
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
                             if (isAudio) { audioUdp?.Dispose(); audioUdp = null; audioCh = ch; audioSetup = true; }
                             else { videoUdp?.Dispose(); videoUdp = null; videoCh = ch; videoSetup = true; }
@@ -203,10 +215,10 @@ namespace V380Decoder.src
                         }
                         else
                         {
-                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"client_port=(\d+)-(\d+)");
-                            if (!transport.Contains("RTP/AVP", StringComparison.OrdinalIgnoreCase) || transport.Contains("multicast", StringComparison.OrdinalIgnoreCase) ||
+                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"(?:^|;)\s*client_port=(\d+)-(\d+)(?:;|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            if (!(protocol is "RTP/AVP" or "RTP/AVP/UDP") || transport.Contains("multicast", StringComparison.OrdinalIgnoreCase) ||
                                 !match.Success || !int.TryParse(match.Groups[1].Value, out int port) || port is < 1 or > 65535 ||
-                                !int.TryParse(match.Groups[2].Value, out int rtcpPort) || rtcpPort is < 1 or > 65535)
+                                !int.TryParse(match.Groups[2].Value, out int rtcpPort) || rtcpPort is < 1 or > 65535 || port == rtcpPort)
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
                             var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port);
                             if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioSetup = true; }
@@ -217,15 +229,18 @@ namespace V380Decoder.src
                     }
 
                 case "PLAY":
-                    if (CompatibilityVideo)
+                    if (!audioSetup && !videoSetup)
+                    { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                    if (CompatibilityVideo && videoSetup)
                     {
                         try { server.Describe(true); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     }
-                    Reply(cseq,
-                        "Session: 1",
-                        $"RTP-Info: url={url}/trackID=0;seq={videoSeq},url={url}/trackID=1;seq={audioSeq}");
+                    var trackInfo = new List<string>();
+                    if (videoSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=0;seq={videoSeq}");
+                    if (audioSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=1;seq={audioSeq}");
+                    Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
                     playing = true;
                     Console.Error.WriteLine($"[RTSP#{id}] playing");
                     break;
@@ -244,6 +259,13 @@ namespace V380Decoder.src
                     Send($"RTSP/1.0 501 Not Implemented\r\nCSeq: {cseq}\r\n\r\n");
                     break;
             }
+        }
+
+        private static string WithoutUserInfo(string url)
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.UserInfo.Length != 0)
+                return new UriBuilder(uri) { UserName = "", Password = "" }.Uri.AbsoluteUri;
+            return url;
         }
 
         void Reply(string cseq, params string[] headers)
@@ -419,7 +441,7 @@ namespace V380Decoder.src
 
             try
             {
-                var udp = pt == 8 ? audioUdp : videoUdp;
+                var udp = pt == RtspAudio.PayloadType(server.AudioCodec) ? audioUdp : videoUdp;
                 if (udp != null) udp.Rtp.Send(frame.AsSpan(4), udp.Destination);
                 else lock (ns) { ns.Write(frame, 0, frame.Length); }
             }

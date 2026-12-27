@@ -10,9 +10,10 @@ namespace V380Decoder.src
 
     internal sealed class AudioPayloadDecoder(byte[] aesKey)
     {
-        // More than 16 seconds of mono, 8 kHz ADPCM per frame is not a reasonable
-        // live audio packet. Bound allocations separately from large video frames.
-        internal const int MaxFrameBytes = 64 * 1024 + 20;
+        // Allow generous headroom for camera-specific packet sizes while bounding
+        // audio allocations separately from large video frames.
+        internal const int MaxMediaBytes = 256 * 1024;
+        internal const int MaxFrameBytes = MaxMediaBytes + 20;
         internal const int BlockBytes = 256;
         internal const int BlockSamples = 505;
 
@@ -105,7 +106,7 @@ namespace V380Decoder.src
         {
             Reset();
             output = Array.Empty<byte>();
-            if (frame == null || frame.Length <= 16 || frame.Length > MaxFrameBytes)
+            if (frame == null || frame.Length <= 16 || frame.Length > MaxMediaBytes + 16)
                 return Reject(AudioDecodeStatus.InvalidLength);
             var media = frame[16..];
             int aligned = media.Length / 16 * 16;

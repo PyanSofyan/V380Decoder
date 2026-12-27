@@ -33,16 +33,27 @@ dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Rel
 
 ## Camera reconnection
 
-Stream-login replies can be shorter than 412 bytes. The decoder reads the
-available response and allows a 200 ms gap for TCP fragments, then sends the
-start command promptly. Fixed-size authentication replies still require all
-256 bytes. A negative stream-login result is reported as a failure.
+Some cameras return a short stream-login (401) reply instead of all 412
+bytes (see #14). After at least eight bytes have arrived, the decoder
+allows a 300 ms idle interval for additional TCP fragments, within a
+five-second overall deadline. Full replies return immediately; fixed
+authentication replies still require all 256 bytes. Negative stream-login
+results are rejected, and the response length is logged without exposing
+credentials or tickets. A failed or cancelled login closes the socket;
+start and control commands are permitted only after successful login
+and stream start, respectively.
 
-If the camera closes its media socket, the decoder closes the old session,
-obtains a fresh authentication ticket, and retries with delays of 1, 2, 4, 8,
-and up to 15 seconds. Control commands are accepted only after streaming has
-started, and packet writes are serialized with socket teardown. Idle reads
-and retry waits respond to cancellation.
+When a media connection fails, the decoder closes the old session and
+obtains a fresh authentication ticket. Unproductive attempts retry after
+2, 4, 8, 16 and up to 30 seconds; after 100 valid frames for the requested
+output mode the next retry waits one second. Connection, reply, media read
+and backoff waits observe cancellation. Reauthentication uses the same
+relay in cloud mode; changing a failing relay is a separate concern (#22).
+
+For device version 31 with media protocol 20, the decoder also sends the
+required stream request and periodic flow-control acknowledgements (#24).
+Other versions retain their existing wire sequence. Camera compatibility
+still depends on the firmware; additional physical-camera testing is welcome.
 
 ## Audio compatibility
 
@@ -55,7 +66,7 @@ The decoder requires two distinct, consecutive, unambiguous frames with the
 same layout; duplicate identities do not confirm a format. Invalid blocks,
 ambiguous plaintext/ciphertext, fragment discontinuities and reconnects
 reset detection. Unsupported data is muted, with a rate-limited diagnostic.
-Audio frames are limited to 64 KiB of media plus the transport header.
+Audio frames are limited to 256 KiB of media plus the transport header.
 Video-only output skips audio processing. RTSP sends audio only when its
 track has been set up by the client.
 
@@ -117,6 +128,8 @@ camera format, so logs from additional models are welcome.
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
+| `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
+| `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
 | `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
@@ -190,17 +203,16 @@ selective `64/80` AES layout and version-21 full-block AES.
 
 Tested with [Onvif Device Manager](https://sourceforge.net/projects/onvifdm/) (ODM), [Onvif Integration](https://www.home-assistant.io/integrations/onvif/) Home Assistant and [Shinobi](https://shinobi.video/)
 
-The bridge provides complete read-only media profiles, HTTP Digest and
+The bridge provides read-only media profiles, HTTP Digest and
 WS-Security UsernameToken authentication when `--secure` is enabled. RTSP
 accepts Digest or Basic authentication and supports UDP unicast, TCP
-interleaving, and `GET_PARAMETER` keepalives. Unsupported operations return
-SOAP faults rather than claiming that a camera setting was changed.
+interleaving, and `GET_PARAMETER` keepalives. Unsupported operations return SOAP faults.
 
 H.264 cameras are exposed through Media1 and Media2 without transcoding.
 For H.265 cameras, Media2 (`/onvif/media2_service`) and RTSP `/live` preserve
 the native HEVC stream. Media1 clients (including older NVRs and ONVIF tools)
 instead receive `Profile_H264` and RTSP `/live/h264`: a real Baseline H.264
-stream encoded by FFmpeg, with PCMA audio. Its resolution fits within
+stream encoded by FFmpeg, with the selected PCMA or PCMU audio format. Its resolution fits within
 1920x1080 while preserving aspect ratio and even dimensions; the original
 HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
 `RTSP` (TCP) stream requests.
@@ -239,8 +251,12 @@ For Docker bridge networking, use RTSP over TCP on the recorder; the bridge's
 UDP RTP ports are allocated dynamically. Advertised URL overrides do not
 publish ports or enable multicast forwarding.
 
-ONVIF errors are logged with operation name and HTTP status. Enable
-`--debug` for all ONVIF operation names. An initial Digest `401` challenge is
+ONVIF errors are logged with HTTP status without request credentials or SOAP contents.
+SOAP requests are limited to 1 MiB. Duplicate HTTP Digest credentials and
+WS-Security password-digest nonces are rejected within their validity windows.
+Legacy clients may use MD5, SHA-1 or plaintext authentication; `--secure`
+enables authentication, not transport encryption. Keep the bridge on a trusted
+network or use appropriately secured network access. An initial Digest `401` challenge is
 normal when followed by a successful authenticated request. NVR-specific
 behavior still requires validation on the actual recorder.
 

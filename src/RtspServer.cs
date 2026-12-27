@@ -124,7 +124,8 @@ namespace V380Decoder.src
                     if (nalType == 33) cachedSps = nal;
                     if (nalType == 34) cachedPps = nal;
                 });
-                int width = videoInfo.Width, height = videoInfo.Height;
+                int width = frame.Width > 0 ? frame.Width : videoInfo.Width;
+                int height = frame.Height > 0 ? frame.Height : videoInfo.Height;
                 if (frame.Codec == VideoCodec.H265 && HevcSpsParser.TryGetDimensions(cachedSps, out int w, out int h))
                 { width = w; height = h; }
                 videoInfo = new(frame.Codec, width, height, frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);

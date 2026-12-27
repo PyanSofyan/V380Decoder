@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
 using System.Xml.Linq;
 
@@ -8,124 +6,168 @@ namespace V380Decoder.src
   public class OnvifHandler
   {
     private static Timer ptzStopTimer;
+    private static long ptzGeneration;
     private static readonly object ptzLock = new();
 
     public static string Handle(string action, string body, HttpContext ctx, V380Client camera, int httpPort, int rtspPort, bool secure = false, string username = "", string password = "", bool transportAuthenticated = false)
     {
       var request = new OnvifSoap(body);
-      action = request.Action;
+      return Authorize(request, ctx, secure, username, password, transportAuthenticated)
+          ?? Dispatch(request, ctx, camera, httpPort, rtspPort);
+    }
+
+    internal static string Authorize(OnvifSoap request, HttpContext ctx, bool secure, string username, string password, bool transportAuthenticated)
+    {
       var clock = ctx.Items[OnvifClock.ContextKey] as OnvifClock ?? new OnvifClock();
       // The parsed SOAP operation is the single source of truth for dispatch and authentication (#25).
-      bool anonymous = request.IsAnonymousDiscovery;
-      if (secure && (request.UsernameToken != null || (!anonymous && !transportAuthenticated)))
+      if (secure && (request.UsernameToken != null || (!request.IsAnonymousDiscovery && !transportAuthenticated)))
       {
-        string error = request.ValidateUsernameToken(username, password, clock.UtcNow);
+        string error = request.ValidateUsernameToken(username, password, clock.UtcNow,
+            ctx.Items[OnvifSoap.ReplayKey] as AuthenticationReplayCache);
         if (error != null)
         {
           ctx.Response.StatusCode = 400;
           return OnvifSoap.Fault("NotAuthorized", error);
         }
       }
+      return null;
+    }
+
+    internal static string Dispatch(OnvifSoap request, HttpContext ctx, V380Client camera, int httpPort, int rtspPort)
+    {
+      string action = request.Action;
+      var clock = ctx.Items[OnvifClock.ContextKey] as OnvifClock ?? new OnvifClock();
       string media = OnvifMedia.Handle(request, ctx, camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12), rtspPort, camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma);
       if (media != null)
       {
         if (XDocument.Parse(media).Descendants().Any(e => e.Name.LocalName == "Fault")) ctx.Response.StatusCode = 400;
         return media;
       }
-      if (Contains(action, body, "GetSystemDateAndTime")) return clock.Get();
-      else if (Contains(action, body, "SetSystemDateAndTime"))
+      bool device = request.Namespace == OnvifSoap.Device;
+      bool ptz = request.Namespace == OnvifSoap.Ptz;
+      bool imaging = request.Namespace == OnvifSoap.Imaging;
+      bool Match(string name) => action == name;
+      if (device && Match("GetSystemDateAndTime")) return clock.Get();
+      else if (device && Match("SetSystemDateAndTime"))
       {
         string result = clock.Set(request);
         if (result != null) { ctx.Response.StatusCode = 400; return result; }
         return OnvifSoap.Envelope(new XElement((XNamespace)request.Namespace + "SetSystemDateAndTimeResponse"));
       }
-      else if (Contains(action, body, "GetDeviceInformation")) return RespGetDeviceInformation(camera);
-      else if (Contains(action, body, "GetServices")) return OnvifServices.GetServices(ctx, request.Parameter("IncludeCapability") == "true");
-      else if (Contains(action, body, "GetScopes")) return RespGetScopes();
-      else if (Contains(action, body, "GetNetworkInterfaces")) return RespGetNetworkInterfaces(camera);
-      else if (Contains(action, body, "GetDNS")) return RespGetDNS();
-      else if (Contains(action, body, "GetNTP")) return RespGetNTP();
-      else if (Contains(action, body, "GetHostname")) return RespGetHostname();
-      else if (Contains(action, body, "GetCapabilities")) return OnvifServices.GetCapabilities(ctx);
-      else if (Contains(action, body, "GetServiceCapabilities")) return RespServiceCapabilities(ctx, request.Namespace);
-      else if (Contains(action, body, "GetPresets")) return RespGetPresets();
-      else if (Contains(action, body, "GetNodes")) return RespGetNodes();
-      else if (Contains(action, body, "GetNode"))
+      else if (device && Match("GetDeviceInformation")) return RespGetDeviceInformation(camera);
+      else if (device && Match("GetServices")) return OnvifServices.GetServices(ctx, request.Parameter("IncludeCapability") == "true");
+      else if (device && Match("GetScopes")) return RespGetScopes();
+      else if (device && Match("GetNetworkInterfaces")) return RespGetNetworkInterfaces(camera);
+      else if (device && Match("GetDNS")) return RespGetDNS();
+      else if (device && Match("GetNTP")) return RespGetNTP();
+      else if (device && Match("GetHostname")) return RespGetHostname();
+      else if (device && Match("GetCapabilities")) return OnvifServices.GetCapabilities(ctx);
+      else if ((device || ptz || imaging) && Match("GetServiceCapabilities")) return RespServiceCapabilities(ctx, request.Namespace);
+      else if (ptz && Match("GetPresets")) return RespGetPresets();
+      else if (ptz && Match("GetNodes")) return RespGetNodes();
+      else if (ptz && Match("GetNode"))
       {
         if (request.Parameter("NodeToken") != "PTZNode_1")
         { ctx.Response.StatusCode = 400; return OnvifSoap.Fault("NoEntity", "Unknown PTZ node token"); }
         return RespGetNodes().Replace("GetNodesResponse", "GetNodeResponse", StringComparison.Ordinal);
       }
-      else if (Contains(action, body, "GetConfigurationOptions")) return RespGetConfigOptions();
-      else if (Contains(action, body, "GetConfigurations")) return RespGetConfigurations();
-      else if (Contains(action, body, "GetConfiguration")) return RespGetConfigurations().Replace("GetConfigurationsResponse", "GetConfigurationResponse", StringComparison.Ordinal);
-      else if (Contains(action, body, "GetStatus")) return RespGetStatus();
-      else if (Contains(action, body, "ContinuousMove")) return HandleContinuousMove(body, camera);
-      else if (Contains(action, body, "AbsoluteMove")) return SoapOk("AbsoluteMove");
-      else if (Contains(action, body, "RelativeMove")) return SoapOk("RelativeMove");
-      else if (Contains(action, body, "GotoHomePosition")) return SoapOk("GotoHomePosition");
-      else if (Contains(action, body, "SetPreset")) return SoapOk("SetPreset");
-      else if (Contains(action, body, "RemovePreset")) return SoapOk("RemovePreset");
-      else if (Contains(action, body, "Stop")) return HandleStop(camera);
-      else if (Contains(action, body, "SetImagingSettings")) return HandleSetImaging(body, camera);
-      else if (Contains(action, body, "GetImagingSettings")) return RespGetImagingSettings();
-      else if (Contains(action, body, "GetMoveOptions")) return RespGetMoveOptions();
-      else if (Contains(action, body, "GetOptions")) return RespGetImagingOptions();
-      else if (Contains(action, body, "GetNetworkProtocols")) return RespGetGetNetworkProtocols(httpPort, rtspPort);
-      else if (Contains(action, body, "GetNetworkDefaultGateway")) return RespGetNetworkDefaultGateway(camera);
-      else if (Contains(action, body, "GetDiscoveryMode")) return RespGetDiscoveryMode();
+      else if (ptz && Match("GetConfigurationOptions")) return RespGetConfigOptions();
+      else if (ptz && Match("GetConfigurations")) return RespGetConfigurations();
+      else if (ptz && Match("GetConfiguration")) return RespGetConfigurations().Replace("GetConfigurationsResponse", "GetConfigurationResponse", StringComparison.Ordinal);
+      else if (ptz && Match("GetStatus")) return RespGetStatus();
+      else if (ptz && Match("ContinuousMove")) return HandleContinuousMove(request, camera, ctx);
+      else if (ptz && Match("Stop")) return HandleStop(camera, ctx);
+      else if (imaging && Match("SetImagingSettings")) return HandleSetImaging(request, camera, ctx);
+      else if (imaging && Match("GetImagingSettings")) return RespGetImagingSettings();
+      else if (imaging && Match("GetMoveOptions")) return RespGetMoveOptions();
+      else if (imaging && Match("GetOptions")) return RespGetImagingOptions();
+      else if (device && Match("GetNetworkProtocols")) return RespGetGetNetworkProtocols(httpPort, rtspPort);
+      else if (device && Match("GetNetworkDefaultGateway")) return RespGetNetworkDefaultGateway(camera);
+      else if (device && Match("GetDiscoveryMode")) return RespGetDiscoveryMode();
       else
       {
-        LogUtils.debug($"[ONVIF] !! Unhandled: {action}");
+        LogUtils.debug("[ONVIF] Unsupported operation");
         ctx.Response.StatusCode = 400;
         return SoapFault("ActionNotSupported", action);
       }
     }
 
 
-    private static string HandleContinuousMove(string body, V380Client camera)
+    private static string CommandFailed(HttpContext ctx)
     {
-      float x = ParseFloat(body, "x");
-      float y = ParseFloat(body, "y");
-      float durationSec = ParseFloat(body, "Timeout", 1.0f);
-      int durationMs = Math.Clamp((int)(durationSec * 1000), 100, 5000);
+      ctx.Response.StatusCode = 503;
+      return OnvifSoap.Fault("Action", "Camera command could not be sent");
+    }
 
+    private static string InvalidArgument(HttpContext ctx, string reason)
+    {
+      ctx.Response.StatusCode = 400;
+      return OnvifSoap.Fault("InvalidArgVal", reason);
+    }
+
+    private static string HandleContinuousMove(OnvifSoap request, V380Client camera, HttpContext ctx)
+    {
+      XNamespace ptz = OnvifSoap.Ptz, schema = OnvifSoap.Schema;
+      var velocity = request.Operation.Element(ptz + "Velocity")?.Element(schema + "PanTilt");
+      if (velocity == null ||
+          !float.TryParse((string)velocity.Attribute("x"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x) ||
+          !float.TryParse((string)velocity.Attribute("y"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y) ||
+          !float.IsFinite(x) || !float.IsFinite(y) || Math.Abs(x) > 1 || Math.Abs(y) > 1)
+        return InvalidArgument(ctx, "Invalid pan/tilt velocity");
+
+      int durationMs = 1000;
+      string duration = request.Parameter("Timeout");
+      if (duration != null)
+      {
+        try
+        {
+          double milliseconds = System.Xml.XmlConvert.ToTimeSpan(duration).TotalMilliseconds;
+          if (milliseconds < 0) return InvalidArgument(ctx, "Invalid PTZ timeout");
+          durationMs = (int)Math.Clamp(milliseconds, 100, 5000);
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException)
+        { return InvalidArgument(ctx, "Invalid PTZ timeout"); }
+      }
+
+      if (camera == null) return CommandFailed(ctx);
       lock (ptzLock)
       {
         ptzStopTimer?.Dispose();
-
-        if (x > 0.1f) { camera.PtzRight(); LogUtils.debug("[ONVIF] PTZ → RIGHT"); }
-        else if (x < -0.1f) { camera.PtzLeft(); LogUtils.debug("[ONVIF] PTZ → LEFT"); }
-        else if (y > 0.1f) { camera.PtzUp(); LogUtils.debug("[ONVIF] PTZ → UP"); }
-        else if (y < -0.1f) { camera.PtzDown(); LogUtils.debug("[ONVIF] PTZ → DOWN"); }
-
-        ptzStopTimer = new Timer(_ => camera.PtzStop(), null, durationMs, Timeout.Infinite);
+        long generation = ++ptzGeneration;
+        bool sent = x > 0.1f ? camera.PtzRight() : x < -0.1f ? camera.PtzLeft() :
+            y > 0.1f ? camera.PtzUp() : y < -0.1f ? camera.PtzDown() : camera.PtzStop();
+        if (!sent) return CommandFailed(ctx);
+        ptzStopTimer = new Timer(_ =>
+        {
+          lock (ptzLock)
+            if (generation == ptzGeneration) camera.PtzStop();
+        }, null, durationMs, Timeout.Infinite);
       }
-
       return SoapOk("ContinuousMove");
     }
 
-    private static string HandleStop(V380Client camera)
+    private static string HandleStop(V380Client camera, HttpContext ctx)
     {
+      if (camera == null) return CommandFailed(ctx);
       lock (ptzLock)
       {
+        ++ptzGeneration;
         ptzStopTimer?.Dispose();
-        camera.PtzStop();
+        if (!camera.PtzStop()) return CommandFailed(ctx);
       }
-      LogUtils.debug("[ONVIF] PTZ → STOP");
       return SoapOk("Stop");
     }
 
-    private static string HandleSetImaging(string body, V380Client camera)
+    private static string HandleSetImaging(OnvifSoap request, V380Client camera, HttpContext ctx)
     {
-      string ir = ParseTag(body, "IrCutFilter").ToUpper();
-      switch (ir)
-      {
-        case "ON": camera.LightOn(); LogUtils.debug("[ONVIF] Light → ON"); break;
-        case "OFF": camera.LightOff(); LogUtils.debug("[ONVIF] Light → OFF"); break;
-        default: camera.LightAuto(); LogUtils.debug("[ONVIF] Light → AUTO"); break;
-      }
-      return SoapOk("SetImagingSettings");
+      XNamespace imaging = OnvifSoap.Imaging, schema = OnvifSoap.Schema;
+      var settings = request.Operation.Element(imaging + "ImagingSettings");
+      string ir = (string)settings?.Element(schema + "IrCutFilter");
+      if (ir is not ("ON" or "OFF" or "AUTO") || settings.Elements().Count() != 1)
+        return InvalidArgument(ctx, "Only IrCutFilter is supported");
+      if (camera == null) return CommandFailed(ctx);
+      bool sent = ir == "ON" ? camera.LightOn() : ir == "OFF" ? camera.LightOff() : camera.LightAuto();
+      return sent ? OnvifSoap.Envelope(new XElement(imaging + "SetImagingSettingsResponse")) : CommandFailed(ctx);
     }
 
     private static string RespGetDeviceInformation(V380Client camera) => Envelope($@"
@@ -133,8 +175,8 @@ namespace V380Decoder.src
                 <tds:Manufacturer>V380</tds:Manufacturer>
                 <tds:Model>V380 Pro</tds:Model>
                 <tds:FirmwareVersion>1.0.0</tds:FirmwareVersion>
-                <tds:SerialNumber>{camera.GetDeviceId()}</tds:SerialNumber>
-                <tds:HardwareId>{camera.GetDeviceVersion()}</tds:HardwareId>
+                <tds:SerialNumber>{camera?.GetDeviceId() ?? ""}</tds:SerialNumber>
+                <tds:HardwareId>{camera?.GetDeviceVersion() ?? ""}</tds:HardwareId>
               </tds:GetDeviceInformationResponse>");
 
     private static string RespGetScopes() => Envelope(@"
@@ -165,11 +207,11 @@ namespace V380Decoder.src
     {
       if (serviceNamespace == "http://www.onvif.org/ver20/imaging/wsdl")
         return OnvifSoap.Envelope(new XElement((XNamespace)serviceNamespace + "GetServiceCapabilitiesResponse", new XElement((XNamespace)serviceNamespace + "Capabilities")));
-      string path = ctx.Request.Path.Value ?? "";
+      
 
-      if (path.Contains("ptz"))
+      if (serviceNamespace == OnvifSoap.Ptz)
         return RespPtzServiceCapabilities();
-      else if (path.Contains("media"))
+      else if (serviceNamespace == OnvifSoap.Media1)
         return RespMediaServiceCapabilities();
       else
         return OnvifSoap.Envelope(new XElement((XNamespace)"http://www.onvif.org/ver10/device/wsdl" + "GetServiceCapabilitiesResponse", OnvifServices.DeviceCapabilities()));
@@ -251,7 +293,7 @@ namespace V380Decoder.src
 
     private static string RespGetNetworkInterfaces(V380Client camera)
     {
-      DeviceInfo info = camera.GetDeviceInfo();
+      DeviceInfo info = camera?.GetDeviceInfo();
       string mac = info?.Mac ?? "00:00:00:00:00:00";
       string ip = info?.Ip ?? NetworkHelper.GetLocalIPAddress();
       int prefixLength = !string.IsNullOrEmpty(info?.Subnet) ? NetworkHelper.SubnetToPrefixLength(info.Subnet) : 24;
@@ -262,14 +304,14 @@ namespace V380Decoder.src
                   <tt:Enabled>true</tt:Enabled>
                   <tt:Info>
                     <tt:Name>eth0</tt:Name>
-                    <tt:HwAddress>{mac}</tt:HwAddress>
+                    <tt:HwAddress>{System.Security.SecurityElement.Escape(mac)}</tt:HwAddress>
                     <tt:MTU>1500</tt:MTU>
                   </tt:Info>
                   <tt:IPv4>
                     <tt:Enabled>true</tt:Enabled>
                     <tt:Config>
                       <tt:Manual>
-                        <tt:Address>{ip}</tt:Address>
+                        <tt:Address>{System.Security.SecurityElement.Escape(ip)}</tt:Address>
                         <tt:PrefixLength>{prefixLength}</tt:PrefixLength>
                       </tt:Manual>
                       <tt:DHCP>false</tt:DHCP>
@@ -363,12 +405,12 @@ namespace V380Decoder.src
             </tds:GetNetworkProtocolsResponse>");
     private static string RespGetNetworkDefaultGateway(V380Client camera)
     {
-      DeviceInfo info = camera.GetDeviceInfo();
+      DeviceInfo info = camera?.GetDeviceInfo();
       string gateway = info?.Gateway ?? "0.0.0.0";
       return Envelope($@"
             <tds:GetNetworkDefaultGatewayResponse>
               <tds:NetworkGateway>
-              <tt:IPv4Address>{gateway}</tt:IPv4Address>
+              <tt:IPv4Address>{System.Security.SecurityElement.Escape(gateway)}</tt:IPv4Address>
               </tds:NetworkGateway>
             </tds:GetNetworkDefaultGatewayResponse>");
     }
@@ -397,32 +439,5 @@ namespace V380Decoder.src
             </s:Body>
             </s:Envelope>";
 
-    static bool Contains(string action, string body, string keyword)
-    {
-      bool match = action.Equals(keyword, StringComparison.Ordinal);
-      if (match) LogUtils.debug($"[ONVIF] request: {keyword}");
-      return match;
-    }
-
-    static float ParseFloat(string body, string tag, float def = 0f)
-    {
-      // match  tag="value"  or  <tag>value</tag>
-      var m = System.Text.RegularExpressions.Regex.Match(
-          body, $@"{tag}=""([^""]+)""", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-      if (!m.Success)
-        m = System.Text.RegularExpressions.Regex.Match(
-            body, $@"<[^>]*{tag}[^>]*>([^<]+)<", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-      return m.Success && float.TryParse(m.Groups[1].Value,
-          System.Globalization.NumberStyles.Float,
-          System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : def;
-    }
-
-    static string ParseTag(string body, string tag)
-    {
-      var m = System.Text.RegularExpressions.Regex.Match(
-          body, $@"<[^>]*{tag}[^>]*>([^<]*)<", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-      return m.Success ? m.Groups[1].Value.Trim() : "";
-    }
   }
 }
-
