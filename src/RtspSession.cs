@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Net;
 using System.Text;
 
 namespace V380Decoder.src
@@ -13,8 +14,12 @@ namespace V380Decoder.src
         private bool authenticated;
         private Thread readThread;
         private volatile bool playing;
-        private volatile bool audioSetup, videoSetup;
         private volatile bool alive = true;
+        private volatile bool videoSetup, audioSetup;
+        private int closed;
+        private readonly DigestAuthentication digest = new();
+        private UdpTransport videoUdp, audioUdp;
+        internal volatile bool CompatibilityVideo;
 
         // interleaved channels negotiated in SETUP
         private byte videoCh = 0, audioCh = 2;
@@ -34,6 +39,7 @@ namespace V380Decoder.src
             this.id = id; this.tcp = tcp; this.server = server;
             this.secure = secure;
             this.authenticated = !secure; // if not secure, auto-authenticate
+            tcp.SendTimeout = 3000;
             ns = tcp.GetStream();
         }
 
@@ -45,54 +51,59 @@ namespace V380Decoder.src
 
         public void Close()
         {
+            if (Interlocked.Exchange(ref closed, 1) != 0) return;
             alive = false;
             playing = false;
             try { tcp.Close(); } catch { }
+            videoUdp?.Dispose();
+            audioUdp?.Dispose();
             OnClose?.Invoke();
         }
 
-        // ── RTSP request reader ──────────────────────────────────
+        // Consume complete RTSP messages and client RTCP interleaved frames.
         void ReadLoop()
         {
-            // RTSP over TCP carries both text requests and binary interleaved frames
-            // ("$" + channel + uint16 length + payload, RFC 2326 §10.12) on the same socket.
-            // Clients send RTCP receiver reports this way while playing; they must be
-            // skipped, not parsed as text, or the next request (e.g. a keep-alive OPTIONS)
-            // is garbled, answered with 501, and the client tears the session down.
             var pending = new List<byte>(8192);
-            var buf = new byte[4096];
+            var buffer = new byte[4096];
             try
             {
                 while (alive)
                 {
-                    int n = ns.Read(buf, 0, buf.Length);
-                    if (n <= 0) break;
-                    pending.AddRange(new ArraySegment<byte>(buf, 0, n));
-
+                    int count = ns.Read(buffer, 0, buffer.Length);
+                    if (count == 0) break;
+                    pending.AddRange(buffer.AsSpan(0, count));
                     while (pending.Count > 0)
                     {
-                        if (pending[0] == (byte)'$')
+                        if (pending[0] == 0x24)
                         {
                             if (pending.Count < 4) break;
-                            int frameLen = 4 + ((pending[2] << 8) | pending[3]);
-                            if (pending.Count < frameLen) break;
-                            pending.RemoveRange(0, frameLen);   // client RTCP, ignore
+                            int size = 4 + (pending[2] << 8) + pending[3];
+                            if (pending.Count < size) break;
+                            pending.RemoveRange(0, size);
                             continue;
                         }
-
-                        int headerEnd = IndexOfHeaderEnd(pending);
-                        if (headerEnd < 0)
+                        int end = -1;
+                        for (int i = 0; i + 3 < pending.Count; i++)
+                            if (pending[i] == 13 && pending[i + 1] == 10 && pending[i + 2] == 13 && pending[i + 3] == 10) { end = i + 4; break; }
+                        const int maxMessagePart = 64 * 1024;
+                        if (end < 0)
                         {
-                            if (pending.Count > 64 * 1024) pending.Clear(); // junk, resync
+                            if (pending.Count > maxMessagePart) throw new IOException("RTSP header too large");
                             break;
                         }
-                        string head = Encoding.ASCII.GetString(pending.GetRange(0, headerEnd).ToArray());
-                        int bodyLen = 0;
-                        var cl = System.Text.RegularExpressions.Regex.Match(head, @"(?im)^Content-Length:\s*(\d+)");
-                        if (cl.Success) bodyLen = int.Parse(cl.Groups[1].Value);
-                        if (pending.Count < headerEnd + bodyLen) break;
-                        pending.RemoveRange(0, headerEnd + bodyLen);
-                        HandleRequest(head);
+                        if (end > maxMessagePart) throw new IOException("RTSP header too large");
+                        string header = Encoding.ASCII.GetString(pending.GetRange(0, end).ToArray());
+                        var contentLengths = header.Split("\r\n").Skip(1)
+                            .Where(l => l.Split(':', 2)[0].Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase)).ToArray();
+                        int bodyLength = 0;
+                        if (contentLengths.Length > 1 || (contentLengths.Length == 1 &&
+                            (!int.TryParse(contentLengths[0].Split(':', 2).ElementAtOrDefault(1)?.Trim(),
+                                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out bodyLength) ||
+                                bodyLength < 0 || bodyLength > maxMessagePart)))
+                            throw new IOException("Invalid RTSP body length");
+                        if (pending.Count < end + bodyLength) break;
+                        pending.RemoveRange(0, end + bodyLength);
+                        HandleRequest(header);
                     }
                 }
             }
@@ -100,43 +111,27 @@ namespace V380Decoder.src
             finally { Close(); }
         }
 
-        // Index just past the first "\r\n\r\n", or -1.
-        static int IndexOfHeaderEnd(List<byte> b)
+        private bool CheckAuth(string header, string method, string target)
         {
-            for (int i = 3; i < b.Count; i++)
-                if (b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r')
-                    return i + 1;
-            return -1;
+            string value = header.Split(':', 2).ElementAtOrDefault(1)?.Trim() ?? "";
+            return DigestAuthentication.VerifyBasic(value, server.Username, server.Password) ||
+                digest.Verify(value, method, target, server.Username, server.Password);
         }
 
-        // ── Authentication ──────────────────────────────────
-        private bool CheckAuth(string authHeader)
+        private sealed class UdpTransport : IDisposable
         {
-            if (string.IsNullOrEmpty(authHeader)) return false;
-
-            var headerParts = authHeader.Split(':', 2);
-            if (headerParts.Length != 2) return false;
-
-            string authValue = headerParts[1].Trim();
-            if (!authValue.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            try
+            public readonly UdpClient Rtp, Rtcp;
+            public readonly IPEndPoint Destination;
+            public int RtpPort => ((IPEndPoint)Rtp.Client.LocalEndPoint).Port;
+            public int RtcpPort => ((IPEndPoint)Rtcp.Client.LocalEndPoint).Port;
+            public UdpTransport(IPAddress remote, int port)
             {
-                string encoded = authValue["Basic ".Length..].Trim();
-                string credential = Encoding.ASCII.GetString(Convert.FromBase64String(encoded));
-                var parts = credential.Split(':', 2);
-
-                if (parts.Length == 2 &&
-                    parts[0] == server.Username &&
-                    parts[1] == server.Password)
-                {
-                    return true;
-                }
+                Destination = new IPEndPoint(remote, port);
+                Rtp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); }
+                catch { Rtp.Dispose(); throw; }
             }
-            catch { }
-
-            return false;
+            public void Dispose() { Rtp.Dispose(); Rtcp.Dispose(); }
         }
 
         void HandleRequest(string req)
@@ -146,21 +141,31 @@ namespace V380Decoder.src
 
             string method = lines[0].Split(' ')[0];
             string url = lines[0].Split(' ').ElementAtOrDefault(1) ?? "";
+            string publicUrl = WithoutUserInfo(url);
             string cseq = lines.FirstOrDefault(l => l.StartsWith("CSeq:", StringComparison.OrdinalIgnoreCase))
                                   ?.Split(':', 2)[1].Trim() ?? "0";
             string transport = lines.FirstOrDefault(l => l.StartsWith("Transport:", StringComparison.OrdinalIgnoreCase)) ?? "";
             string authHeader = lines.FirstOrDefault(l => l.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase)) ?? "";
-
             // Check authentication for methods other than OPTIONS (if secure)
             if (secure && method != "OPTIONS" && !authenticated)
             {
-                if (!CheckAuth(authHeader))
+                if (!CheckAuth(authHeader, method, url))
                 {
                     Send($"RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n" +
+                         $"WWW-Authenticate: {digest.Challenge()}\r\n" +
                          $"WWW-Authenticate: Basic realm=\"V380 Authentication\"\r\n\r\n");
                     return;
                 }
                 authenticated = true;
+            }
+
+            if (method is "DESCRIBE" or "SETUP")
+            {
+                bool compatible = Uri.TryCreate(url, UriKind.Absolute, out var target) &&
+                    target.AbsolutePath.Split('/').Contains("h264");
+                if ((videoSetup || audioSetup) && CompatibilityVideo != compatible)
+                { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
+                CompatibilityVideo = compatible;
             }
 
             switch (method)
@@ -171,40 +176,77 @@ namespace V380Decoder.src
 
                 case "DESCRIBE":
                     {
-                        string sdp = server.BuildSdp();
+                        string sdp;
+                        try { sdp = server.Describe(CompatibilityVideo); }
+                        catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
+                        {
+                            Console.Error.WriteLine($"[RTSP#{id}] H.264 compatibility stream unavailable: {ex.Message}");
+                            Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n");
+                            break;
+                        }
                         byte[] body = Encoding.ASCII.GetBytes(sdp);
                         Send($"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n" +
-                             $"Content-Type: application/sdp\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
+                             $"Content-Type: application/sdp\r\nContent-Base: {publicUrl.TrimEnd('/')}/\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
                         break;
                     }
 
                 case "SETUP":
                     {
-                        bool isAudio = url.Contains("trackID=1");
-                        // Parse interleaved channels from client Transport header
-                        // e.g. Transport: RTP/AVP/TCP;unicast;interleaved=0-1
-                        byte ch = (byte)(isAudio ? 2 : 0);
-                        var m = System.Text.RegularExpressions.Regex.Match(transport, @"interleaved=(\d+)-(\d+)");
-                        if (m.Success) ch = byte.Parse(m.Groups[1].Value);
-                        if (isAudio) { audioCh = ch; audioSetup = true; }
-                        else { videoCh = ch; videoSetup = true; }
-
-                        Reply(cseq,
-                            $"Transport: RTP/AVP/TCP;unicast;interleaved={ch}-{ch + 1}",
-                            "Session: 1");
+                        string track = Uri.TryCreate(url, UriKind.Absolute, out var trackUri) ? trackUri.AbsolutePath.Split('/').Last() : "";
+                        if (track is not ("trackID=0" or "trackID=1"))
+                        { Send($"RTSP/1.0 404 Not Found\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                        bool isAudio = track == "trackID=1";
+                        string protocol = transport.Split(':', 2).ElementAtOrDefault(1)?.Trim().Split(';')[0].Trim().ToUpperInvariant();
+                        bool tcpTransport = protocol == "RTP/AVP/TCP";
+                        if (tcpTransport)
+                        {
+                            byte ch = (byte)(isAudio ? 2 : 0);
+                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"(?:^|;)\s*interleaved=(\d+)-(\d+)(?:;|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            if (transport.Contains("multicast", StringComparison.OrdinalIgnoreCase) ||
+                                (transport.Contains("interleaved=", StringComparison.OrdinalIgnoreCase) &&
+                                    (!match.Success || !byte.TryParse(match.Groups[1].Value, out ch) || ch > 254 ||
+                                        !byte.TryParse(match.Groups[2].Value, out byte controlCh) || controlCh != ch + 1)) ||
+                                (isAudio ? videoSetup && videoUdp == null && Math.Abs(ch - videoCh) <= 1 :
+                                    audioSetup && audioUdp == null && Math.Abs(ch - audioCh) <= 1))
+                            { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                            if (isAudio) { audioUdp?.Dispose(); audioUdp = null; audioCh = ch; audioSetup = true; }
+                            else { videoUdp?.Dispose(); videoUdp = null; videoCh = ch; videoSetup = true; }
+                            Reply(cseq, $"Transport: RTP/AVP/TCP;unicast;interleaved={ch}-{ch + 1}", "Session: 1");
+                        }
+                        else
+                        {
+                            var match = System.Text.RegularExpressions.Regex.Match(transport, @"(?:^|;)\s*client_port=(\d+)-(\d+)(?:;|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            if (!(protocol is "RTP/AVP" or "RTP/AVP/UDP") || transport.Contains("multicast", StringComparison.OrdinalIgnoreCase) ||
+                                !match.Success || !int.TryParse(match.Groups[1].Value, out int port) || port is < 1 or > 65535 ||
+                                !int.TryParse(match.Groups[2].Value, out int rtcpPort) || rtcpPort is < 1 or > 65535 || port == rtcpPort)
+                            { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                            var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port);
+                            if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioSetup = true; }
+                            else { videoUdp?.Dispose(); videoUdp = udp; videoSetup = true; }
+                            Reply(cseq, $"Transport: RTP/AVP;unicast;client_port={port}-{rtcpPort};server_port={udp.RtpPort}-{udp.RtcpPort}", "Session: 1");
+                        }
                         break;
                     }
 
                 case "PLAY":
-                    Reply(cseq,
-                        "Session: 1",
-                        $"RTP-Info: url={url}/trackID=0;seq={videoSeq},url={url}/trackID=1;seq={audioSeq}");
+                    if (!audioSetup && !videoSetup)
+                    { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
+                    if (CompatibilityVideo && videoSetup)
+                    {
+                        try { server.Describe(true); }
+                        catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
+                        { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
+                    }
+                    var trackInfo = new List<string>();
+                    if (videoSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=0;seq={videoSeq}");
+                    if (audioSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=1;seq={audioSeq}");
+                    Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
                     playing = true;
                     Console.Error.WriteLine($"[RTSP#{id}] playing");
                     break;
 
-                case "GET_PARAMETER":   // common keep-alive
-                case "SET_PARAMETER":
+                case "GET_PARAMETER":
+                case "SET_PARAMETER": // NVR keep-alive support from #25.
                     Reply(cseq, "Session: 1");
                     break;
 
@@ -217,6 +259,13 @@ namespace V380Decoder.src
                     Send($"RTSP/1.0 501 Not Implemented\r\nCSeq: {cseq}\r\n\r\n");
                     break;
             }
+        }
+
+        private static string WithoutUserInfo(string url)
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.UserInfo.Length != 0)
+                return new UriBuilder(uri) { UserName = "", Password = "" }.Uri.AbsoluteUri;
+            return url;
         }
 
         void Reply(string cseq, params string[] headers)
@@ -392,9 +441,11 @@ namespace V380Decoder.src
 
             try
             {
-                lock (ns) { ns.Write(frame, 0, frame.Length); }
+                var udp = pt == RtspAudio.PayloadType(server.AudioCodec) ? audioUdp : videoUdp;
+                if (udp != null) udp.Rtp.Send(frame.AsSpan(4), udp.Destination);
+                else lock (ns) { ns.Write(frame, 0, frame.Length); }
             }
-            catch { alive = false; }
+            catch { Close(); }
         }
     }
 }

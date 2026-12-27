@@ -128,6 +128,8 @@ camera format, so logs from additional models are welcome.
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
+| `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
+| `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
 | `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
@@ -200,6 +202,63 @@ selective `64/80` AES layout and version-21 full-block AES.
 ## ONVIF Support
 
 Tested with [Onvif Device Manager](https://sourceforge.net/projects/onvifdm/) (ODM), [Onvif Integration](https://www.home-assistant.io/integrations/onvif/) Home Assistant and [Shinobi](https://shinobi.video/)
+
+The bridge provides read-only media profiles, HTTP Digest and
+WS-Security UsernameToken authentication when `--secure` is enabled. RTSP
+accepts Digest or Basic authentication and supports UDP unicast, TCP
+interleaving, and `GET_PARAMETER` keepalives. Unsupported operations return SOAP faults.
+
+H.264 cameras are exposed through Media1 and Media2 without transcoding.
+For H.265 cameras, Media2 (`/onvif/media2_service`) and RTSP `/live` preserve
+the native HEVC stream. Media1 clients (including older NVRs and ONVIF tools)
+instead receive `Profile_H264` and RTSP `/live/h264`: a real Baseline H.264
+stream encoded by FFmpeg, with the selected PCMA or PCMU audio format. Its resolution fits within
+1920x1080 while preserving aspect ratio and even dimensions; the original
+HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
+`RTSP` (TCP) stream requests.
+
+The compatibility encoder starts on RTSP DESCRIBE, is shared by all H.264
+viewers of the same camera, and stops when the last viewer disconnects.
+It uses additional CPU while active. FFmpeg with `libx264` is required
+(included in the Docker image). If it cannot start, RTSP returns `503` and
+logs the encoder error instead of mislabeling HEVC as H.264. Video codec,
+resolution, and frame rate for the native stream are taken from the
+received video, including HEVC SPS dimensions.
+
+`GetNode` returns the same PTZ node as `GetNodes`. NVR
+`SetSystemDateAndTime` requests update only the bridge's in-memory ONVIF
+clock and time-zone metadata; they never change the host or camera clock.
+Manual time advances from the requested UTC time, and NTP mode follows
+the host UTC clock. These settings reset when the bridge restarts.
+
+For Dahua or another NVR, enable `--enable-onvif` and add the **decoder
+server's IP and HTTP port** as an ONVIF device. Use the camera credentials
+configured for the bridge when `--secure` is enabled. Each camera container
+needs its own HTTP and RTSP ports; discovery identities are stable and
+unique per camera ID. Remove the old failed NVR entry before re-adding so
+it can refresh cached service and profile data.
+
+Docker host networking is recommended for multicast discovery and UDP RTP.
+With published ports or a reverse proxy, advertise externally reachable
+URLs explicitly (adjust these example addresses and ports):
+
+```text
+--onvif-url http://192.168.1.3:8081
+--rtsp-url rtsp://192.168.1.3:8555/live
+```
+
+For Docker bridge networking, use RTSP over TCP on the recorder; the bridge's
+UDP RTP ports are allocated dynamically. Advertised URL overrides do not
+publish ports or enable multicast forwarding.
+
+ONVIF errors are logged with HTTP status without request credentials or SOAP contents.
+SOAP requests are limited to 1 MiB. Duplicate HTTP Digest credentials and
+WS-Security password-digest nonces are rejected within their validity windows.
+Legacy clients may use MD5, SHA-1 or plaintext authentication; `--secure`
+enables authentication, not transport encryption. Keep the bridge on a trusted
+network or use appropriately secured network access. An initial Digest `401` challenge is
+normal when followed by a successful authenticated request. NVR-specific
+behavior still requires validation on the actual recorder.
 
 **Enable ONVIF:**
 ```bash
