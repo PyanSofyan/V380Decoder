@@ -255,7 +255,7 @@ namespace V380Decoder.src
             string response = OnvifHandler.Authorize(request, ctx, secure, username, password, transportAuthenticated);
             if (response == null && client != null && !client.StreamInfo.Known &&
                 request.Namespace is OnvifSoap.Media1 or OnvifSoap.Media2 &&
-                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or "GetVideoEncoderConfigurationOptions" or "GetVideoSources" or "GetStreamUri")
+                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or "GetVideoEncoderConfigurationOptions" or "GetCompatibleVideoEncoderConfigurations" or "GetVideoSources" or "GetVideoSourceConfigurations" or "GetVideoSourceConfiguration" or "GetCompatibleVideoSourceConfigurations" or "GetStreamUri" or "GetSnapshotUri")
             {
                 try { await client.VideoReady.WaitAsync(TimeSpan.FromSeconds(3), ctx.RequestAborted); }
                 catch (TimeoutException)

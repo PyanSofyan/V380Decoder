@@ -58,6 +58,8 @@ public class H264CompatibilityTests
         server.Start();
         using var native = new TcpClient();
         using var legacy = new TcpClient();
+        using var nativeSub = new TcpClient();
+        using var legacySub = new TcpClient();
         using var cancel = new CancellationTokenSource();
         byte[] input = VideoPayloadDecoderTests.BuildHevcAccessUnit();
         Task feed = Task.Run(async () =>
@@ -72,6 +74,8 @@ public class H264CompatibilityTests
         {
             await native.ConnectAsync("127.0.0.1", server.BoundPort);
             await legacy.ConnectAsync("127.0.0.1", server.BoundPort);
+            await nativeSub.ConnectAsync("127.0.0.1", server.BoundPort);
+            await legacySub.ConnectAsync("127.0.0.1", server.BoundPort);
             await Task.Delay(60);
             string root = $"rtsp://127.0.0.1:{server.BoundPort}/live";
             string original = await Request(native.GetStream(), $"DESCRIBE {root} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
@@ -81,13 +85,22 @@ public class H264CompatibilityTests
             Assert.Contains("H264/90000", compatible);
             Assert.DoesNotContain("H265/90000", compatible);
             Assert.Contains("sprop-parameter-sets=", compatible);
-            foreach (var (client, path) in new[] { (native, root), (legacy, root + "/h264") })
+            string sub = $"rtsp://127.0.0.1:{server.BoundPort}/sub";
+            string compatibleSub = root + "/h264/sub";
+            string nativeSubSdp = await Request(nativeSub.GetStream(), $"DESCRIBE {sub} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+            Assert.Contains("H265/90000", nativeSubSdp);
+            string legacySubSdp = await Request(legacySub.GetStream(), $"DESCRIBE {compatibleSub} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+            Assert.Contains("H264/90000", legacySubSdp);
+            Assert.DoesNotContain("H265/90000", legacySubSdp);
+            foreach (var (client, path) in new[] { (native, root), (legacy, root + "/h264"), (nativeSub, sub), (legacySub, compatibleSub) })
             {
                 await Request(client.GetStream(), $"SETUP {path}/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
                 await Request(client.GetStream(), $"PLAY {path} RTSP/1.0\r\nCSeq: 3\r\n\r\n");
             }
             Assert.Equal(97, await VideoPayloadType(native.GetStream()));
             Assert.Equal(96, await VideoPayloadType(legacy.GetStream()));
+            Assert.Equal(97, await VideoPayloadType(nativeSub.GetStream()));
+            Assert.Equal(96, await VideoPayloadType(legacySub.GetStream()));
             original = await Request(native.GetStream(), $"DESCRIBE {root} RTSP/1.0\r\nCSeq: 4\r\n\r\n", discardRtp: true);
             Assert.Contains("H265/90000", original);
         }

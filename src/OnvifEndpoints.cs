@@ -11,6 +11,18 @@ internal static class OnvifEndpoints
     public static string SnapshotUri(HttpContext ctx) => HttpBase(ctx) + "/snapshot";
     public static string CompatibilityStreamUri(HttpContext ctx, int port) => StreamUri(ctx, port).TrimEnd('/') + "/h264";
 
+    public static string SubStreamUri(HttpContext ctx, int port, bool compatibility)
+    {
+        if (compatibility) return CompatibilityStreamUri(ctx, port).TrimEnd('/') + "/sub";
+        var builder = new UriBuilder(StreamUri(ctx, port));
+        string path = builder.Path.TrimEnd('/');
+        // Preserve the original contributor's /sub RTSP alias. For a
+        // published prefix keep the prefix; custom main paths get a child.
+        builder.Path = path.EndsWith("/live", StringComparison.Ordinal)
+            ? path[..^5] + "/sub" : path + "/sub";
+        return builder.Uri.AbsoluteUri;
+    }
+
     public static string Validate(string value, params string[] schemes)
     {
         if (string.IsNullOrEmpty(value)) return null;

@@ -217,6 +217,25 @@ stream encoded by FFmpeg, with the selected PCMA or PCMU audio format. Its resol
 HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
 `RTSP` (TCP) stream requests.
 
+Both ONVIF media services advertise two fixed profiles for NVRs that require a
+main and sub-stream slot (including Dahua DMSS and the NVR web interface):
+
+| Service / camera codec | Main profile and URI | Sub profile and URI |
+| --- | --- | --- |
+| Media1 or Media2 / H.264 | `Profile_1` — `/live` | `Profile_2` — `/sub` |
+| Media2 / H.265 | `Profile_1` — `/live` | `Profile_2` — `/sub` |
+| Media1 / H.265 | `Profile_H264` — `/live/h264` | `Profile_H264_2` — `/live/h264/sub` |
+
+Both profiles share the video source, audio and PTZ configuration. They
+have distinct video encoder configuration tokens and RTSP URLs, but carry
+the same video resolution, codec and audio. The sub profile is **not** a
+lower-bitrate SD stream and does not create another camera connection or
+compatibility encoder. Additional simultaneous viewers still consume
+network bandwidth. With an advertised RTSP URL ending in `/live`, the sub
+URL replaces that suffix with `/sub`; other custom paths append `/sub`.
+For Media1 HEVC compatibility the sub URL appends `/h264/sub` to the main
+native URL. If using a proxy, route the additional paths as well.
+
 The compatibility encoder starts on RTSP DESCRIBE, is shared by all H.264
 viewers of the same camera, and stops when the last viewer disconnects.
 It uses additional CPU while active. FFmpeg with `libx264` is required

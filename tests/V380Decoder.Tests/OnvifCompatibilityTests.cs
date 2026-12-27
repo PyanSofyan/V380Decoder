@@ -115,7 +115,9 @@ public class OnvifCompatibilityTests
         var info = new VideoStreamInfo(VideoCodec.H264, 1920, 1080, 15);
         var all = Media("GetProfiles", OnvifSoap.Media1, ctx, info);
         var single = Media("GetProfile", OnvifSoap.Media1, ctx, info, new XElement((XNamespace)OnvifSoap.Media1 + "ProfileToken", "Profile_1"));
-        XElement profile = all.Descendants((XNamespace)OnvifSoap.Media1 + "Profiles").Single();
+        var profiles = all.Descendants((XNamespace)OnvifSoap.Media1 + "Profiles").ToArray();
+        Assert.Equal(2, profiles.Length);
+        XElement profile = profiles[0];
         Assert.Equal(profile.Elements().Select(e => e.Name), single.Descendants((XNamespace)OnvifSoap.Media1 + "Profile").Single().Elements().Select(e => e.Name));
         Assert.Equal(new[] { "Name", "VideoSourceConfiguration", "AudioSourceConfiguration", "VideoEncoderConfiguration", "AudioEncoderConfiguration", "PTZConfiguration" }, profile.Elements().Select(e => e.Name.LocalName));
         var video = profile.Element(T + "VideoEncoderConfiguration");
@@ -123,7 +125,9 @@ public class OnvifCompatibilityTests
         Assert.Equal("1920", video.Element(T + "Resolution").Element(T + "Width").Value);
         Assert.Equal("15", video.Element(T + "RateControl").Element(T + "FrameRateLimit").Value);
         Assert.Equal("G711", profile.Element(T + "AudioEncoderConfiguration").Element(T + "Encoding").Value);
-        var encoder = Media("GetVideoEncoderConfigurations", OnvifSoap.Media1, ctx, info).Descendants((XNamespace)OnvifSoap.Media1 + "Configurations").Single();
+        var encoders = Media("GetVideoEncoderConfigurations", OnvifSoap.Media1, ctx, info).Descendants((XNamespace)OnvifSoap.Media1 + "Configurations").ToArray();
+        Assert.Equal(2, encoders.Length);
+        var encoder = encoders[0];
         Assert.True(XNode.DeepEquals(video.Elements().First(), encoder.Elements().First()));
         Assert.True(video.Elements().Zip(encoder.Elements()).All(pair => XNode.DeepEquals(pair.First, pair.Second)));
         Assert.Equal((string)video.Attribute("token"), (string)encoder.Attribute("token"));
@@ -135,12 +139,16 @@ public class OnvifCompatibilityTests
         var info = new VideoStreamInfo(VideoCodec.H265, 1920, 3240, 12);
         var doc = Media("GetProfiles", OnvifSoap.Media2, Context(), info);
         XNamespace ns = OnvifSoap.Media2;
-        var encoder = doc.Descendants(ns + "VideoEncoder").Single();
+        var encoders = doc.Descendants(ns + "VideoEncoder").ToArray();
+        Assert.Equal(2, encoders.Length);
+        var encoder = encoders[0];
         Assert.Equal("H265", encoder.Element(T + "Encoding").Value);
         Assert.Equal("3240", encoder.Element(T + "Resolution").Element(T + "Height").Value);
         Assert.Equal(new[] { "Name", "UseCount", "Encoding", "Resolution", "RateControl", "Quality" }, encoder.Elements().Select(e => e.Name.LocalName));
-        Assert.Equal("PCMA", doc.Descendants(ns + "AudioEncoder").Single().Element(T + "Encoding").Value);
-        var legacy = Media("GetProfiles", OnvifSoap.Media1, Context(), info).Descendants(T + "VideoEncoderConfiguration").Single();
+        Assert.Equal("PCMA", doc.Descendants(ns + "AudioEncoder").First().Element(T + "Encoding").Value);
+        var legacyEncoders = Media("GetProfiles", OnvifSoap.Media1, Context(), info).Descendants(T + "VideoEncoderConfiguration").ToArray();
+        Assert.Equal(2, legacyEncoders.Length);
+        var legacy = legacyEncoders[0];
         Assert.Equal("H264", legacy.Element(T + "Encoding").Value);
         Assert.Equal("Baseline", legacy.Element(T + "H264").Element(T + "H264Profile").Value);
         Assert.Equal("640", legacy.Element(T + "Resolution").Element(T + "Width").Value);
@@ -233,7 +241,9 @@ public class OnvifCompatibilityTests
         XNamespace ns = OnvifSoap.Media2;
         var info = new VideoStreamInfo(VideoCodec.H265, 1920, 1080, 12);
         var doc = Media("GetProfiles", ns.NamespaceName, Context(), info, new XElement(ns + "Type", "VideoEncoder"));
-        Assert.Single(doc.Descendants(ns + "Configurations").Single().Elements());
+        var configurations = doc.Descendants(ns + "Configurations").ToArray();
+        Assert.Equal(2, configurations.Length);
+        Assert.All(configurations, config => Assert.Single(config.Elements()));
         Assert.Contains("NoProfile", Media("GetProfiles", ns.NamespaceName, Context(), info, new XElement(ns + "Token", "missing")).ToString());
     }
 

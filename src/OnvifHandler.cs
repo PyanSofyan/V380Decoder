@@ -245,11 +245,11 @@ namespace V380Decoder.src
                 </tptz:PTZNode>
               </tptz:GetNodesResponse>");
 
-    private static string RespGetConfigurations() => Envelope(@"
+    private static string RespGetConfigurations() => Envelope($@"
               <tptz:GetConfigurationsResponse>
                 <tptz:PTZConfiguration token=""PTZConfig_1"">
                   <tt:Name>PTZ</tt:Name>
-                  <tt:UseCount>1</tt:UseCount>
+                  <tt:UseCount>{OnvifMedia.ProfileCount}</tt:UseCount>
                   <tt:NodeToken>PTZNode_1</tt:NodeToken>
                 </tptz:PTZConfiguration>
               </tptz:GetConfigurationsResponse>");

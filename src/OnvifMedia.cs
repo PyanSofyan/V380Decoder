@@ -6,20 +6,33 @@ namespace V380Decoder.src;
 internal static class OnvifMedia
 {
     private static readonly XNamespace T = OnvifSoap.Schema;
+    // Both ONVIF profiles reference the same camera feed. For legacy Media1
+    // clients of HEVC cameras, both reference the same compatibility encoder.
+    internal const int ProfileCount = 2;
+    private sealed record MediaProfile(string Token, string EncoderToken, string Name, bool IsSub);
+    private static MediaProfile[] Profiles(bool compatibility) => compatibility
+        ? [new("Profile_H264", "VideoEnc_H264", "V380 Live", false),
+           new("Profile_H264_2", "VideoEnc_H264_2", "V380 Sub", true)]
+        : [new("Profile_1", "VideoEnc_1", "V380 Live", false),
+           new("Profile_2", "VideoEnc_2", "V380 Sub", true)];
+
     private static XElement E(string name, object value) => new(T + name, value);
-    private static XElement Entity(XName name, string token, string display, params object[] fields) =>
-        new(name, new XAttribute("token", token), E("Name", display), E("UseCount", 1), fields);
+    private static XElement Entity(XName name, string token, string display, int useCount, params object[] fields) =>
+        new(name, new XAttribute("token", token), E("Name", display), E("UseCount", useCount), fields);
     private static XElement Resolution(string name, VideoStreamInfo info) => new(T + name, E("Width", info.Width), E("Height", info.Height));
     private static XElement Multicast() => new(T + "Multicast", new XElement(T + "Address", E("Type", "IPv4"), E("IPv4Address", "0.0.0.0")),
         E("Port", 0), E("TTL", 0), E("AutoStart", false));
-    private static XElement VideoSource(XName name, VideoStreamInfo info) => Entity(name, "VideoSrcCfg_1", "VideoSource",
-        E("SourceToken", "VideoSource_1"), new XElement(T + "Bounds", new XAttribute("x", 0), new XAttribute("y", 0),
+    private static string VideoSourceToken(bool compatibility) => compatibility ? "VideoSource_H264" : "VideoSource_1";
+    private static string VideoSourceConfigToken(bool compatibility) => compatibility ? "VideoSrcCfg_H264" : "VideoSrcCfg_1";
+    private static XElement VideoSource(XName name, VideoStreamInfo info, bool compatibility) =>
+        Entity(name, VideoSourceConfigToken(compatibility), "VideoSource", ProfileCount,
+        E("SourceToken", VideoSourceToken(compatibility)), new XElement(T + "Bounds", new XAttribute("x", 0), new XAttribute("y", 0),
             new XAttribute("width", info.Width), new XAttribute("height", info.Height)));
-    private static XElement AudioSource(XName name) => Entity(name, "AudioSrcCfg_1", "AudioSource", E("SourceToken", "AudioSource_1"));
+    private static XElement AudioSource(XName name) => Entity(name, "AudioSrcCfg_1", "AudioSource", ProfileCount, E("SourceToken", "AudioSource_1"));
 
-    internal static XElement VideoEncoder(XName name, VideoStreamInfo info, bool media2)
+    private static XElement VideoEncoder(XName name, VideoStreamInfo info, bool media2, MediaProfile profile)
     {
-        var result = Entity(name, "VideoEnc_1", "VideoEncoder", E("Encoding", info.Codec.ToString()), Resolution("Resolution", info));
+        var result = Entity(name, profile.EncoderToken, "VideoEncoder", 1, E("Encoding", info.Codec.ToString()), Resolution("Resolution", info));
         if (!media2) result.Add(E("Quality", 5));
         result.Add(new XElement(T + "RateControl", E("FrameRateLimit", info.FrameRate), media2 ? null : E("EncodingInterval", 1), E("BitrateLimit", info.Bitrate)));
         if (media2) { result.SetAttributeValue("GovLength", info.GovLength); result.Add(E("Quality", 5)); }
@@ -28,21 +41,21 @@ internal static class OnvifMedia
     }
 
     private static XElement AudioEncoder(XName name, bool media2, RtspAudioCodec audioCodec) => media2
-        ? Entity(name, "AudioEnc_1", RtspAudio.EncodingName(audioCodec), E("Encoding", RtspAudio.EncodingName(audioCodec)), E("Bitrate", 64), E("SampleRate", 8))
-        : Entity(name, "AudioEnc_1", RtspAudio.EncodingName(audioCodec), E("Encoding", "G711"), E("Bitrate", 64), E("SampleRate", 8), Multicast(), E("SessionTimeout", "PT60S"));
+        ? Entity(name, "AudioEnc_1", RtspAudio.EncodingName(audioCodec), ProfileCount, E("Encoding", RtspAudio.EncodingName(audioCodec)), E("Bitrate", 64), E("SampleRate", 8))
+        : Entity(name, "AudioEnc_1", RtspAudio.EncodingName(audioCodec), ProfileCount, E("Encoding", "G711"), E("Bitrate", 64), E("SampleRate", 8), Multicast(), E("SessionTimeout", "PT60S"));
 
-    private static XElement Profile(XName name, VideoStreamInfo info, bool media2, HashSet<string> types, RtspAudioCodec audioCodec)
+    private static XElement Profile(XName name, VideoStreamInfo info, bool media2, bool compatibility, MediaProfile profile, HashSet<string> types, RtspAudioCodec audioCodec)
     {
-        var result = new XElement(name, new XAttribute("token", "Profile_1"), new XAttribute("fixed", true));
+        var result = new XElement(name, new XAttribute("token", profile.Token), new XAttribute("fixed", true));
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Schema;
-        result.Add(new XElement(media2 ? ns + "Name" : T + "Name", "V380 Live"));
+        result.Add(new XElement(media2 ? ns + "Name" : T + "Name", profile.Name));
         bool Has(string type) => !media2 || types.Count == 0 || types.Contains("All") || types.Contains(type);
         var configs = new List<XElement>();
-        if (Has("VideoSource")) configs.Add(VideoSource(ns + (media2 ? "VideoSource" : "VideoSourceConfiguration"), info));
+        if (Has("VideoSource")) configs.Add(VideoSource(ns + (media2 ? "VideoSource" : "VideoSourceConfiguration"), info, compatibility));
         if (Has("AudioSource")) configs.Add(AudioSource(ns + (media2 ? "AudioSource" : "AudioSourceConfiguration")));
-        if (Has("VideoEncoder")) configs.Add(VideoEncoder(ns + (media2 ? "VideoEncoder" : "VideoEncoderConfiguration"), info, media2));
+        if (Has("VideoEncoder")) configs.Add(VideoEncoder(ns + (media2 ? "VideoEncoder" : "VideoEncoderConfiguration"), info, media2, profile));
         if (Has("AudioEncoder")) configs.Add(AudioEncoder(ns + (media2 ? "AudioEncoder" : "AudioEncoderConfiguration"), media2, audioCodec));
-        if (Has("PTZ")) configs.Add(Entity(ns + (media2 ? "PTZ" : "PTZConfiguration"), "PTZConfig_1", "PTZ",
+        if (Has("PTZ")) configs.Add(Entity(ns + (media2 ? "PTZ" : "PTZConfiguration"), "PTZConfig_1", "PTZ", ProfileCount,
             E("NodeToken", "PTZNode_1"), E("DefaultContinuousPanTiltVelocitySpace", "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"), E("DefaultPTZTimeout", "PT1S")));
         if (media2) result.Add(new XElement(ns + "Configurations", configs));
         else result.Add(configs);
@@ -53,7 +66,7 @@ internal static class OnvifMedia
     {
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         return new XElement(ns + "Capabilities", new XAttribute("SnapshotUri", true),
-            new XElement(ns + "ProfileCapabilities", new XAttribute("MaximumNumberOfProfiles", 1),
+            new XElement(ns + "ProfileCapabilities", new XAttribute("MaximumNumberOfProfiles", ProfileCount),
                 media2 ? new XAttribute("ConfigurationsSupported", "VideoSource AudioSource VideoEncoder AudioEncoder PTZ") : null),
             new XElement(ns + "StreamingCapabilities", media2 ? new XAttribute("RTSPStreaming", true) : null,
                 new XAttribute("RTPMulticast", false), new XAttribute("RTP_RTSP_TCP", true)));
@@ -67,38 +80,45 @@ internal static class OnvifMedia
         if (compatibility) info = H264CompatibilityStream.OutputInfo(info);
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         string action = request.Action;
-        string Reply(params object[] fields)
-        {
-            var response = new XElement(ns + (action + "Response"), fields);
-            if (compatibility)
-            {
-                string Map(string value) => value switch { "Profile_1" => "Profile_H264", "VideoEnc_1" => "VideoEnc_H264",
-                    "VideoSrcCfg_1" => "VideoSrcCfg_H264", "VideoSource_1" => "VideoSource_H264", _ => value };
-                foreach (var attribute in response.DescendantsAndSelf().Attributes("token")) attribute.Value = Map(attribute.Value);
-                foreach (var source in response.Descendants(T + "SourceToken")) source.Value = Map(source.Value);
-            }
-            return OnvifSoap.Envelope(response);
-        }
-        string profile = request.Parameter(media2 && action == "GetProfiles" ? "Token" : "ProfileToken");
-        if (profile != null && profile != (compatibility ? "Profile_H264" : "Profile_1")) return OnvifSoap.Fault("NoProfile", "Unknown profile token");
+        string Reply(params object[] fields) => OnvifSoap.Envelope(new XElement(ns + (action + "Response"), fields));
+
+        // Never search the SOAP body with regex or rewrite serialized XML.
+        // Match only the exact, namespace-qualified request parameters.
+        var profiles = Profiles(compatibility);
+        string profileParameter = media2 && action == "GetProfiles" ? "Token" : "ProfileToken";
+        if (request.Operation.Elements(ns + profileParameter).Skip(1).Any() ||
+            request.Operation.Elements(ns + "ConfigurationToken").Skip(1).Any())
+            return OnvifSoap.Fault("InvalidArgVal", "Duplicate profile or configuration token");
+        string profile = request.Parameter(profileParameter);
+        var selectedProfile = profile == null ? profiles[0] : profiles.SingleOrDefault(p => p.Token == profile);
+        if (selectedProfile == null) return OnvifSoap.Fault("NoProfile", "Unknown profile token");
         string token = request.Parameter("ConfigurationToken");
-        string expectedToken = action.Contains("VideoEncoder") ? "VideoEnc_1" : action.Contains("AudioEncoder") ? "AudioEnc_1" :
-            action.Contains("VideoSource") ? "VideoSrcCfg_1" : action.Contains("AudioSource") ? "AudioSrcCfg_1" : null;
-        if (compatibility && expectedToken is "VideoEnc_1" or "VideoSrcCfg_1") expectedToken = expectedToken.Replace("_1", "_H264");
-        if (token != null && token != expectedToken) return OnvifSoap.Fault("NoConfig", "Unknown configuration token");
+        bool videoEncoder = action is "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
+            "GetCompatibleVideoEncoderConfigurations" or "GetVideoEncoderConfigurationOptions";
+        var selectedEncoder = videoEncoder && token != null
+            ? profiles.SingleOrDefault(p => p.EncoderToken == token) : selectedProfile;
+        string expectedToken = action.Contains("AudioEncoder") ? "AudioEnc_1" :
+            action.Contains("VideoSource") ? VideoSourceConfigToken(compatibility) :
+            action.Contains("AudioSource") ? "AudioSrcCfg_1" : null;
+        if (token != null && (videoEncoder ? selectedEncoder == null : token != expectedToken))
+            return OnvifSoap.Fault("NoConfig", "Unknown configuration token");
         switch (action)
         {
             case "GetProfiles":
             case "GetProfile":
                 var types = request.Operation.Elements(ns + "Type").Select(e => e.Value).ToHashSet();
-                return Reply(Profile(ns + (action == "GetProfiles" ? "Profiles" : "Profile"), info, media2, types, audioCodec));
+                if (action == "GetProfile")
+                    return Reply(Profile(ns + "Profile", info, media2, compatibility, selectedProfile, types, audioCodec));
+                var requestedProfiles = profile == null ? profiles : new[] { selectedProfile };
+                return Reply(requestedProfiles.Select(p => Profile(ns + "Profiles", info, media2, compatibility, p, types, audioCodec)).ToArray());
             case "GetStreamUri":
                 string protocol = request.Operation.Descendants().FirstOrDefault(e => e.Name.LocalName == "Protocol")?.Value;
                 string streamType = request.Operation.Descendants().FirstOrDefault(e => e.Name.LocalName == "Stream")?.Value;
                 if ((media2 && protocol != null && protocol != "RtspUnicast" && protocol != "RTSP") ||
                     (!media2 && (streamType == "RTP-Multicast" || protocol == "HTTP")))
                     return OnvifSoap.Fault("ActionNotSupported", "Only unicast RTSP streaming is supported");
-                string uri = compatibility ? OnvifEndpoints.CompatibilityStreamUri(ctx, rtspPort) : OnvifEndpoints.StreamUri(ctx, rtspPort);
+                string uri = selectedProfile.IsSub ? OnvifEndpoints.SubStreamUri(ctx, rtspPort, compatibility) :
+                    compatibility ? OnvifEndpoints.CompatibilityStreamUri(ctx, rtspPort) : OnvifEndpoints.StreamUri(ctx, rtspPort);
                 return media2 ? Reply(new XElement(ns + "Uri", uri)) : Reply(new XElement(ns + "MediaUri",
                     E("Uri", uri), E("InvalidAfterConnect", false), E("InvalidAfterReboot", false), E("Timeout", "PT0S")));
             case "GetSnapshotUri":
@@ -108,7 +128,10 @@ internal static class OnvifMedia
             case "GetVideoEncoderConfigurations":
             case "GetVideoEncoderConfiguration":
             case "GetCompatibleVideoEncoderConfigurations":
-                return Reply(VideoEncoder(ns + (action == "GetVideoEncoderConfiguration" ? "Configuration" : "Configurations"), info, media2));
+                if (action == "GetVideoEncoderConfiguration")
+                    return Reply(VideoEncoder(ns + "Configuration", info, media2, selectedEncoder));
+                var encoders = token == null ? profiles : new[] { selectedEncoder };
+                return Reply(encoders.Select(p => VideoEncoder(ns + "Configurations", info, media2, p)).ToArray());
             case "GetAudioEncoderConfigurations":
             case "GetAudioEncoderConfiguration":
             case "GetCompatibleAudioEncoderConfigurations":
@@ -116,13 +139,13 @@ internal static class OnvifMedia
             case "GetVideoSourceConfigurations":
             case "GetVideoSourceConfiguration":
             case "GetCompatibleVideoSourceConfigurations":
-                return Reply(VideoSource(ns + (action == "GetVideoSourceConfiguration" ? "Configuration" : "Configurations"), info));
+                return Reply(VideoSource(ns + (action == "GetVideoSourceConfiguration" ? "Configuration" : "Configurations"), info, compatibility));
             case "GetAudioSourceConfigurations":
             case "GetAudioSourceConfiguration":
             case "GetCompatibleAudioSourceConfigurations":
                 return Reply(AudioSource(ns + (action == "GetAudioSourceConfiguration" ? "Configuration" : "Configurations")));
             case "GetVideoSources":
-                return Reply(new XElement(ns + "VideoSources", new XAttribute("token", "VideoSource_1"), E("Framerate", info.FrameRate), Resolution("Resolution", info)));
+                return Reply(new XElement(ns + "VideoSources", new XAttribute("token", VideoSourceToken(compatibility)), E("Framerate", info.FrameRate), Resolution("Resolution", info)));
             case "GetAudioSources": return Reply(new XElement(ns + "AudioSources", new XAttribute("token", "AudioSource_1"), E("Channels", 1)));
             case "GetVideoEncoderConfigurationOptions":
                 var range = new XElement(T + "QualityRange", E("Min", 5), E("Max", 5));
