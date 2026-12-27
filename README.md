@@ -47,8 +47,9 @@ When a media connection fails, the decoder closes the old session and
 obtains a fresh authentication ticket. Unproductive attempts retry after
 2, 4, 8, 16 and up to 30 seconds; after 100 valid frames for the requested
 output mode the next retry waits one second. Connection, reply, media read
-and backoff waits observe cancellation. Reauthentication uses the same
-relay in cloud mode; changing a failing relay is a separate concern (#22).
+and backoff waits observe cancellation. Reauthentication normally uses the same
+relay in cloud mode; bounded relay rediscovery can recover from media silence
+or repeated short sessions (see #22 and Cloud Streaming below).
 
 For device version 31 with media protocol 20, the decoder also sends the
 required stream request and periodic flow-control acknowledgements (#24).
@@ -126,6 +127,7 @@ camera format, so logs from additional models are welcome.
 | `--ip` | - | ⚠️ If LAN | Camera IP address (required for LAN source) |
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
+| `--relay-refresh-minutes` | `5` | No | Cloud relay rediscovery interval/cooldown; `0` disables |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--quality` | `hd` | No | Requested camera quality: `sd` (0) or `hd` (1) |
 | `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
@@ -189,6 +191,28 @@ Streaming via relay server (relay IP automatically detected):
 ```bash
 ./V380Decoder --id 12345678 --username admin --password password --source cloud
 ```
+
+Ordinary reconnects keep the current relay. In cloud mode, V380Decoder can
+rediscover a relay without restarting the process or its RTSP/ONVIF/HTTP listeners:
+
+- After the configured number of minutes without a **validated frame for the
+  requested output** (video for RTSP/video modes, audio for audio mode). Control
+  packets, invalid frames and irrelevant audio/video do not reset this timer.
+- After at least five unexpectedly ended stream sessions shorter than 60 seconds
+  within five minutes, once the process has been running for at least three
+  minutes (#22). This check runs before reconnecting, never interrupts a
+  productive stream, and excludes shutdown and deliberate quality changes.
+
+Use `--relay-refresh-minutes 8` or set `V380_RELAY_REFRESH_MINUTES=8` in the
+container environment; the CLI option takes precedence. The default is five
+whole minutes. Both triggers share this minimum interval between automatic dispatcher
+lookups (including unsuccessful lookups); `0` disables automatic rediscovery
+but not the existing reconnects or startup discovery. LAN mode is unaffected.
+Each lookup is bounded to ten seconds; candidate TCP probes use the configured
+camera port. A different reachable relay is preferred; if none is available,
+the current address is retained. The next connection always gets fresh auth.
+A responsive TCP port does not guarantee a reliable media stream; the cloud
+service must offer another relay for rediscovery to help.
 
 For newer encrypted cameras, startup logs should report the detected codec and
 decryption layout, for example:

@@ -20,7 +20,8 @@ namespace V380Decoder.src
         private bool streamLoginAccepted;
         private bool streamReady;
         private StreamFlowControl flowControl;
-        private readonly string ip;
+        private volatile string ip;
+        private readonly RelayRefreshPolicy relayRefresh;
         private readonly int port;
         private readonly uint deviceId;
         private readonly string username, password;
@@ -96,11 +97,21 @@ namespace V380Decoder.src
         }
 
 
-        public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg, AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma, CameraQuality quality = CameraQuality.Hd)
+        public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg, AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma, CameraQuality quality = CameraQuality.Hd, int relayRefreshMinutes = ArgParser.DefaultRelayRefreshMinutes)
+            : this(ip, port, deviceId, username, password, source, mode, enableMjpeg,
+                new RelayRefreshPolicy(source, relayRefreshMinutes), audioFormat, rtspAudioCodec, quality)
+        {
+        }
+
+        internal V380Client(string ip, int port, uint deviceId, string username, string password,
+            SourceStream source, OutputMode mode, bool enableMjpeg, RelayRefreshPolicy relayRefresh,
+            AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma,
+            CameraQuality quality = CameraQuality.Hd)
         {
             _ = CameraQualityOption.Name(quality);
             requestedQuality = quality;
             this.ip = ip;
+            this.relayRefresh = relayRefresh;
             this.port = port;
             this.deviceId = deviceId;
             this.username = username;
@@ -146,12 +157,23 @@ namespace V380Decoder.src
                 bool attemptedStream = false;
                 sessionMediaFrames = 0;
                 bool streaming = false;
-                monitoring.BeginConnection();
+                bool authStarted = false;
                 try
                 {
                     if (previousQuality.HasValue && previousQuality != quality)
                         ResetQualityMedia(rtsp);
                     previousQuality = quality;
+                    string relay = relayRefresh.RefreshIfDue(ip, (int)deviceId, port, attempt.Token);
+                    attempt.Token.ThrowIfCancellationRequested();
+                    if (relay != ip)
+                    {
+                        ip = relay;
+                        // Protocol negotiation and retry delays may differ on the new relay.
+                        compatibility = new StreamLoginCompatibility();
+                        backoff = new ReconnectBackoff();
+                    }
+                    monitoring.BeginConnection();
+                    authStarted = true;
                     long authStart = Stopwatch.GetTimestamp();
                     int auth = GetAuthTicket(attempt.Token);
                     monitoring.SetAuthDuration((long)Stopwatch.GetElapsedTime(authStart).TotalMilliseconds);
@@ -175,6 +197,7 @@ namespace V380Decoder.src
                             if (StartStream())
                             {
                                 streaming = true;
+                                relayRefresh.SessionStarted();
                                 monitoring.Streaming();
                                 lock (qualityLock)
                                     if (!attempt.IsCancellationRequested) connectedQuality = quality;
@@ -192,12 +215,13 @@ namespace V380Decoder.src
                     {
                         if (streaming) monitoring.ReceiveError();
                         else if (attemptedStream) monitoring.StreamLoginFailed();
-                        else monitoring.AuthenticationFailed(false);
+                        else if (authStarted) monitoring.AuthenticationFailed(false);
                     }
                     Console.Error.WriteLine($"[ERROR] Connection attempt failed: {ex.Message}");
                 }
                 finally
                 {
+                    relayRefresh.SessionEnded(attempt.IsCancellationRequested);
                     monitoring.Disconnected();
                     CloseStream();
                     lock (qualityLock) connectedQuality = null;
@@ -578,6 +602,15 @@ namespace V380Decoder.src
                         break;
                     }
 
+                    // Even a connection carrying only control, corrupt video, or the
+                    // wrong media type must not suppress a due cloud relay lookup.
+                    if (relayRefresh.MediaSilenceDue())
+                    {
+                        if (!ct.IsCancellationRequested) monitoring.ReceiveError();
+                        Console.Error.WriteLine("[STREAM] No usable media; requesting cloud relay rediscovery");
+                        break;
+                    }
+
                     if (!initialMediaReceived && sessionMediaFrames > 0)
                     {
                         initialMediaReceived = true;
@@ -827,6 +860,7 @@ namespace V380Decoder.src
 
         private void RecordSessionFrame()
         {
+            relayRefresh.MediaReceived();
             if (sessionMediaFrames < ReconnectBackoff.HealthyFrameCount)
                 sessionMediaFrames++;
         }
