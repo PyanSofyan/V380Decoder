@@ -37,8 +37,9 @@ jobs:
       - name: Restore and test with xUnit v3
         run: |
           dotnet restore V380Decoder.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -p:WarningsAsErrors=NU1900%3BNU1903%3BNU1904%3BNU1905
-          dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release --no-restore --logger "console;verbosity=normal" --logger "trx;LogFileName=tests.trx" --results-directory "$RUNNER_TEMP/v380-tests"
-          python3 scripts/check-test-discovery.py "$RUNNER_TEMP/v380-tests/tests.trx"
+          # Baseline: 323 tests passed on the pre-migration main branch.
+          # The per-module MTP minimum excludes skipped tests.
+          dotnet test --project tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release --no-restore -- --minimum-expected-tests 323
       - name: Audit production and test NuGet dependencies
         run: |
           dotnet list V380Decoder.sln package --include-transitive --vulnerable --format json > vulnerable.json

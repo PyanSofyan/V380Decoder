@@ -28,7 +28,7 @@ a keyframe.
 Run the decryption, SDP, RTP transport, and snapshot, FFmpeg and color regression tests:
 
 ```bash
-dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
+dotnet test --project tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
 ```
 
 ## Camera reconnection
@@ -669,6 +669,8 @@ license notices, build provenance and corresponding source archive in /app.
 Redistributors must also account for the licenses and corresponding sources
 of all other packages in the image.
 
+The .NET 10 test runner uses Microsoft.Testing.Platform (xUnit v3),
+and CI requires at least the 323 tests executed before migration.
 CI checks the production image, audits NuGet dependencies (including transitives),
 and reports high/critical image findings with Trivy. Docker image findings are
 report-only while upstream package fixes are tracked; the NuGet high/critical

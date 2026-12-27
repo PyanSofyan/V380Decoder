@@ -67,7 +67,7 @@ The original `GET /api/status` behavior remains unchanged for compatibility. Use
 ## Test
 
 ```sh
-dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
+dotnet test --project tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
 ```
 
 Tests include telemetry counter updates and security of the metrics endpoint. The monitoring workflow additionally validates all API field mappings against the C# snapshot definition, imports and re-imports the template into disposable Zabbix 7.4 and 8.0 installations (PostgreSQL 19.0), links it to a host and polls an authenticated HTTP fixture using the same schema. See `tests/monitoring`. Physical camera behavior and your own deployment/network configuration still need local verification.
