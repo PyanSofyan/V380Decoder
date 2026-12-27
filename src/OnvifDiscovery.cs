@@ -78,7 +78,7 @@ public class OnvifDiscovery : IDisposable
                 new XElement(addressing + "EndpointReference", new XElement(addressing + "Address", endpointId)),
                 new XElement(discovery + "Types", "dn:NetworkVideoTransmitter"),
                 new XElement(discovery + "Scopes", "onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/Profile/Streaming " + CameraName.NameScope(cameraName)),
-                new XElement(discovery + "XAddrs", baseUrl + "/onvif/device_service"), new XElement(discovery + "MetadataVersion", 1)))))).ToString();
+                new XElement(discovery + "XAddrs", baseUrl + "/onvif/device_service"), new XElement(discovery + "MetadataVersion", 1)))))).ToString(SaveOptions.DisableFormatting);
     }
 
     public void Dispose()

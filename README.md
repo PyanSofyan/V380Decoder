@@ -234,6 +234,9 @@ The bridge provides read-only media profiles, HTTP Digest and
 WS-Security UsernameToken authentication when `--secure` is enabled. RTSP
 accepts Digest or Basic authentication and supports UDP unicast, TCP
 interleaving, and `GET_PARAMETER` keepalives. Unsupported operations return SOAP faults.
+SOAP responses (including WS-Discovery replies and faults) use compact XML
+without indentation for compatibility with older NVRs. Both media profiles
+and the XML data are preserved.
 
 H.264 cameras are exposed through Media1 and Media2 without transcoding.
 For H.265 cameras, Media2 (`/onvif/media2_service`) and RTSP `/live` preserve
