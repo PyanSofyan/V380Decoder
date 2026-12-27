@@ -408,6 +408,69 @@ public class ReconnectTests
         }
     }
 
+    [Fact]
+    public async Task CloudSilenceRotatesRelayWithFreshAuthAndUpdatesMetrics()
+    {
+        using var firstListener = NewListener();
+        int port = ((IPEndPoint)firstListener.LocalEndpoint).Port;
+        using var secondListener = new TcpListener(IPAddress.Parse("127.0.0.2"), port);
+        secondListener.Start();
+        var clock = new RelayRefreshPolicyTests.ManualClock();
+        int lookups = 0;
+        var policy = new RelayRefreshPolicy(SourceStream.Cloud, 5, clock, (id, selectedPort, current, _) =>
+        {
+            Assert.Equal(1, id);
+            Assert.Equal(port, selectedPort);
+            Assert.Equal("127.0.0.1", current);
+            Interlocked.Increment(ref lookups);
+            return Task.FromResult("127.0.0.2");
+        });
+        using var client = new V380Client("127.0.0.1", port, 1, "test", "test",
+            SourceStream.Cloud, OutputMode.Rtsp, false, policy);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = stop.Token;
+        var run = Task.Run(() => client.RunConnectionLoop(null, ct));
+        try
+        {
+            using (var auth = await firstListener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 100, 10, ct);
+            using var first = await firstListener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(first, SourceStream.Cloud, 100, 10, ct);
+
+            byte[] video = new byte[12 + 16 + 8];
+            video[0] = 0x7f;
+            video[3] = 1;
+            video[7] = 24;
+            new byte[] { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x55 }.CopyTo(video, 28);
+            await first.GetStream().WriteAsync(video, ct);
+            await CheckFlowControl(first, ct, count: 29, expectedAck: 30);
+            Assert.Equal(1, client.GetMetrics("Test", null, 8080, 8554).video_frames_total);
+            clock.AdvanceSeconds(300);
+            // Wake the read loop with a valid control packet, not usable media.
+            // The receive loop may already have noticed the deadline between
+            // fragments. Either EOF or a reset is valid during this close.
+            try
+            {
+                var oldStream = first.GetStream();
+                await oldStream.WriteAsync(new byte[] { 0x7f, 0x5b, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0 }, ct);
+                Assert.Equal(0, await oldStream.ReadAsync(new byte[1], ct));
+            }
+            catch (IOException) { }
+
+            using (var auth = await secondListener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 200, 20, ct);
+            using var second = await secondListener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(second, SourceStream.Cloud, 200, 20, ct);
+            Assert.Equal(1, Volatile.Read(ref lookups));
+            Assert.Equal("127.0.0.2", client.GetMetrics("Test", null, 8080, 8554).upstream_address);
+        }
+        finally
+        {
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(6));
+        }
+    }
+
     private static TcpListener NewListener()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

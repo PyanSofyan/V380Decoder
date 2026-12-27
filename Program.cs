@@ -27,11 +27,14 @@ if (args.Length > 0)
     string source = ArgParser.GetArg(args, "--source", "lan");
     string output = ArgParser.GetArg(args, "--output", "rtsp");
     CameraQuality quality;
+    int relayRefreshMinutes;
     AudioOutputFormat audioFormat;
     RtspAudioCodec rtspAudioCodec;
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
     try
     {
+        relayRefreshMinutes = ArgParser.GetRelayRefreshMinutes(args,
+            Environment.GetEnvironmentVariable(ArgParser.RelayRefreshEnvironmentVariable));
         quality = CameraQualityOption.Parse(ArgParser.GetArg(args, "--quality", "hd"));
         audioFormat = AudioOutput.Parse(ArgParser.GetArg(args, "--audio-format", "pcma"));
         rtspAudioCodec = output is "audio" or "video" ? RtspAudioCodec.Pcma : RtspAudio.FromOutputFormat(audioFormat);
@@ -100,13 +103,16 @@ if (args.Length > 0)
     string relayIp = string.Empty;
     if (sourceStream == SourceStream.Cloud)
     {
-        relayIp = await DispatchRelayServer.GetServerIPAsync(id);
+        relayIp = await DispatchRelayServer.GetServerIPAsync(id, port, null, CancellationToken.None);
         if (string.IsNullOrEmpty(relayIp))
         {
             Console.Error.WriteLine("[V380] failed to get relay server");
             return;
         }
         Console.Error.WriteLine($"[V380] using relay server {relayIp}");
+        Console.Error.WriteLine(relayRefreshMinutes == 0
+            ? "[V380] Automatic relay rediscovery disabled"
+            : $"[V380] Relay rediscovery after {relayRefreshMinutes} minute(s) without usable media or repeated short sessions");
     }
 
 
@@ -122,7 +128,8 @@ if (args.Length > 0)
         enableMjpeg,
         audioFormat,
         rtspAudioCodec,
-        quality
+        quality,
+        relayRefreshMinutes
     );
 
     RtspServer rtsp = null;
@@ -228,6 +235,10 @@ CONNECTION OPTIONS:
   --source <mode>        Source type: 'lan' or 'cloud' (default: lan)
                          lan   - Direct connection to camera IP
                          cloud - Connection via relay server
+  --relay-refresh-minutes <n>
+                         Cloud relay rediscovery after n minutes without usable media
+                         or repeated short sessions, at most once per n minutes.
+                         Overrides V380_RELAY_REFRESH_MINUTES (default: 5; 0: disabled).
 
 OUTPUT OPTIONS:
   --output <type>        Output type: 'video', 'audio', or 'rtsp' (default: rtsp)
