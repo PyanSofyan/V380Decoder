@@ -10,6 +10,7 @@ namespace V380Decoder.src
         private TcpClient authClient, streamClient;
         private NetworkStream authStream, streamStream;
         private readonly object streamSendLock = new();
+        private bool streamLoginAccepted;
         private bool streamReady;
         private StreamFlowControl flowControl;
         private readonly string ip;
@@ -242,6 +243,29 @@ namespace V380Decoder.src
         internal bool StreamLogin(CancellationToken ct)
         {
             CloseStream();
+            bool accepted = false;
+            try
+            {
+                if (!TryStreamLogin(ct)) return false;
+                lock (streamSendLock)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (streamStream == null) return false;
+                    streamLoginAccepted = true;
+                    accepted = true;
+                    return true;
+                }
+            }
+            finally
+            {
+                // A failed or cancelled login must not leave a usable media socket,
+                // even when StreamLogin is called outside RunConnectionLoop.
+                if (!accepted) CloseStream();
+            }
+        }
+
+        private bool TryStreamLogin(CancellationToken ct)
+        {
             communicationVersion = 0;
             streamClient = new TcpClient
             {
@@ -307,7 +331,8 @@ namespace V380Decoder.src
             }
 
             int result = (int)ReadUInt32LE(resp401, 4);
-            if (result == -11 || result == -12)
+            // Firmware may report negative errors other than -11 and -12.
+            if (result < 0)
             {
                 Console.Error.WriteLine($"[STREAM] login failed result={result}");
                 return false;
@@ -356,7 +381,7 @@ namespace V380Decoder.src
             ResetAudioDecoder();
 
             if (deviceVersion > 30) GenerateMediaKey(authTicket);
-            Console.Error.WriteLine($"[STREAM] login OK communicationVersion={communicationVersion}");
+            Console.Error.WriteLine($"[STREAM] login OK communicationVersion={communicationVersion} responseBytes={resp401.Length}");
             return true;
         }
 
@@ -365,11 +390,16 @@ namespace V380Decoder.src
             Console.Error.WriteLine($"[STREAM] starting stream...");
             lock (streamSendLock)
             {
-                streamReady = false;
+                if (!streamLoginAccepted || streamStream == null) return false;
+                if (streamReady) return true;
                 flowControl = null;
                 bool extended = CameraStreamProtocol.RequiresFlowControl(deviceVersion, communicationVersion);
                 if (!CameraStreamProtocol.Start(payload => SendData(streamStream, payload), extended))
+                {
+                    needReconnect = true;
+                    CloseStream();
                     return false;
+                }
                 flowControl = extended ? new StreamFlowControl() : null;
                 streamReady = true;
                 needReconnect = false;
@@ -789,6 +819,7 @@ namespace V380Decoder.src
             lock (streamSendLock)
             {
                 streamReady = false;
+                streamLoginAccepted = false;
                 flowControl = null;
                 streamStream?.Close();
                 streamClient?.Close();
