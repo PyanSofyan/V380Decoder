@@ -10,6 +10,7 @@ namespace V380Decoder.src
         private TcpClient authClient, streamClient;
         private NetworkStream authStream, streamStream;
         private readonly object streamSendLock = new();
+        private bool streamLoginAccepted;
         private bool streamReady;
         private StreamFlowControl flowControl;
         private readonly string ip;
@@ -25,6 +26,7 @@ namespace V380Decoder.src
         private int frameheight = 720;
         private byte[] aesKey = new byte[16];
         private volatile bool needReconnect = false;
+        private int sessionMediaFrames; // validated frames for the requested output
         private DeviceInfo deviceInfo;
         private readonly VideoPayloadDecoder videoPayloadDecoder;
         private readonly AudioPayloadDecoder audioPayloadDecoder;
@@ -32,6 +34,25 @@ namespace V380Decoder.src
         internal RtspAudioCodec StreamAudioCodec { get; }
         private byte? nativeOutputType;
         private long nextAudioDiagnostic;
+        private VideoStreamInfo streamInfo = new(VideoCodec.H264, 1280, 720, 12, false);
+        private readonly TaskCompletionSource videoReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal VideoStreamInfo StreamInfo => Volatile.Read(ref streamInfo);
+        internal Task VideoReady => videoReady.Task;
+
+        internal void UpdateVideoInfo(byte[] payload, VideoCodec codec, int rate, bool keyframe)
+        {
+            var previous = StreamInfo;
+            if (codec == VideoCodec.H265 && (keyframe || !previous.Known))
+                AnnexB.Parse(payload, codec, (type, nal) =>
+                {
+                    if (type == 33 && HevcSpsParser.TryGetDimensions(nal, out int width, out int height))
+                    { frameWidth = width; frameheight = height; }
+                });
+            int fps = rate is > 0 and <= 120 ? rate : 12;
+            var next = new VideoStreamInfo(codec, frameWidth, frameheight, fps);
+            if (next != previous) Volatile.Write(ref streamInfo, next);
+            videoReady.TrySetResult();
+        }
 
 
         public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg, AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma)
@@ -55,60 +76,67 @@ namespace V380Decoder.src
         public void Run(RtspServer rtsp, CancellationToken ct)
         {
             SetDeviceInfo();
+            RunConnectionLoop(rtsp, ct);
+        }
+
+        // Every stream attempt obtains its own auth ticket. Keep retry and
+        // cleanup in one loop so no failure can spin on stale credentials.
+        internal void RunConnectionLoop(RtspServer rtsp, CancellationToken ct)
+        {
+            var backoff = new ReconnectBackoff();
             while (!ct.IsCancellationRequested)
             {
+                sessionMediaFrames = 0;
                 try
                 {
-                    int auth = GetAuthTicket();
-                    if (auth == 0) continue;
-                    if (auth == -1) break;
+                    int auth = GetAuthTicket(ct);
+                    if (auth == -1) break; // permanent authentication failure
 
-                    if (!StreamLogin())
+                    if (auth == 1 && !ct.IsCancellationRequested && StreamLogin(ct))
                     {
-                        Console.Error.WriteLine("[STREAM] Retrying...");
-                        CloseStream();
-                        continue;
+                        ct.ThrowIfCancellationRequested();
+                        if (StartStream())
+                            ReceiveFrames(mode, rtsp, ct);
                     }
-
-                    if (!StartStream())
-                    {
-                        Console.Error.WriteLine("[STREAM] Retrying...");
-                        continue;
-                    }
-
-                    ReceiveFrames(mode, rtsp, ct);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     Console.Error.WriteLine("[STREAM] Operation cancelled");
                     break;
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"[ERROR] Fatal error: {ex.Message}");
-                    Console.Error.WriteLine($"[ERROR] Stack trace: {ex.StackTrace}");
-                    Thread.Sleep(3000);
+                    Console.Error.WriteLine($"[ERROR] Connection attempt failed: {ex.Message}");
                 }
                 finally
                 {
-                    Console.Error.WriteLine("[STREAM] Closing connection...");
+                    // Close before waiting; control commands cannot target the lost session.
                     CloseStream();
                 }
+
+                if (ct.IsCancellationRequested) break;
+                int delay = backoff.NextDelayMilliseconds(sessionMediaFrames);
+                Console.Error.WriteLine($"[STREAM] Reconnecting with fresh authentication in {delay / 1000}s");
+                if (ct.WaitHandle.WaitOne(delay)) break;
             }
         }
 
-        public int GetAuthTicket()
+        public int GetAuthTicket() => GetAuthTicket(CancellationToken.None);
+
+        internal int GetAuthTicket(CancellationToken ct)
         {
+            // An unsuccessful attempt must not leave the previous ticket/session available.
+            authTicket = 0;
+            sessionId = 0;
+            ct.ThrowIfCancellationRequested();
             try
             {
-                authClient = new TcpClient();
-                var r = authClient.BeginConnect(ip, port, null, null);
-                if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+                authClient = new TcpClient { SendTimeout = CameraStreamProtocol.ReplyTimeoutMilliseconds };
+                if (!CameraStreamProtocol.TryConnect(authClient, ip, port, ct))
                 {
                     Console.Error.WriteLine("[AUTH] failed connecting to socket. retrying...");
                     return 0;
                 }
-                authClient.EndConnect(r);
                 authStream = authClient.GetStream();
 
                 var encryptedPassword = GeneratePassword(password);
@@ -136,6 +164,7 @@ namespace V380Decoder.src
                     Array.Copy(userBytes, 0, cmd1167, 71, Math.Min(userBytes.Length, 32)); //username
                     Array.Copy(encryptedPassword, 0, cmd1167, 103, Math.Min(encryptedPassword.Length, 64)); //password
                 }
+                ct.ThrowIfCancellationRequested();
                 if (!SendData(authStream, cmd1167))
                 {
                     Console.Error.WriteLine("[AUTH] failed send request. retrying...");
@@ -143,7 +172,8 @@ namespace V380Decoder.src
                 }
 
                 var resp = CameraStreamProtocol.ReadReply(authStream,
-                    CameraStreamProtocol.AuthReplySize, CameraStreamProtocol.AuthReplySize);
+                    CameraStreamProtocol.AuthReplySize, CameraStreamProtocol.AuthReplySize,
+                    cancellationToken: ct);
                 if (resp == null || resp.Length < 256)
                 {
                     Console.Error.WriteLine("[AUTH] failed receive response. retrying...");
@@ -157,7 +187,14 @@ namespace V380Decoder.src
                     return 0;
                 }
                 uint loginResult = ReadUInt32LE(resp, 4);
-                if (loginResult is not (1001 or 1002))
+                // 1002 was observed after a restart while the old session was
+                // still active (PR #21). Do not use any ticket from this response.
+                if (loginResult == 1002)
+                {
+                    Console.Error.WriteLine("[AUTH] login rejected with result 1002. retrying...");
+                    return 0;
+                }
+                if (loginResult != 1001)
                 {
                     if (loginResult == 1011)
                         Console.Error.WriteLine($"[AUTH] invalid username. exiting...");
@@ -166,7 +203,7 @@ namespace V380Decoder.src
                     else if (loginResult == 1018)
                         Console.Error.WriteLine($"[AUTH] invalid device id. exiting...");
                     else
-                        Console.Error.WriteLine($"[AUTH] login failed result: {loginResult} (expected 1001 or 1002). exiting...");
+                        Console.Error.WriteLine($"[AUTH] login failed result: {loginResult} (expected 1001). exiting...");
 
                     return -1;
                 }
@@ -201,8 +238,11 @@ namespace V380Decoder.src
                 authTicket = ticket;
 
                 Console.Error.WriteLine($"[AUTH] success deviceVersion={deviceVersion}");
-                authStream.Close(); authClient.Close();
                 return 1;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -212,13 +252,39 @@ namespace V380Decoder.src
             finally
             {
                 authStream?.Close(); authClient?.Close();
+                authStream = null; authClient = null;
             }
         }
 
 
-        public bool StreamLogin()
+        public bool StreamLogin() => StreamLogin(CancellationToken.None);
+
+        internal bool StreamLogin(CancellationToken ct)
         {
             CloseStream();
+            bool accepted = false;
+            try
+            {
+                if (!TryStreamLogin(ct)) return false;
+                lock (streamSendLock)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (streamStream == null) return false;
+                    streamLoginAccepted = true;
+                    accepted = true;
+                    return true;
+                }
+            }
+            finally
+            {
+                // A failed or cancelled login must not leave a usable media socket,
+                // even when StreamLogin is called outside RunConnectionLoop.
+                if (!accepted) CloseStream();
+            }
+        }
+
+        private bool TryStreamLogin(CancellationToken ct)
+        {
             communicationVersion = 0;
             streamClient = new TcpClient
             {
@@ -227,14 +293,11 @@ namespace V380Decoder.src
                 SendBufferSize = 0x10000,
                 SendTimeout = CameraStreamProtocol.ReplyTimeoutMilliseconds
             };
-            var r = streamClient.BeginConnect(ip, port, null, null);
-            if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+            if (!CameraStreamProtocol.TryConnect(streamClient, ip, port, ct))
             {
                 Console.Error.WriteLine("[STREAM] failed connecting to socket. retrying...");
                 return false;
             }
-            ;
-            streamClient.EndConnect(r);
             lock (streamSendLock)
                 streamStream = streamClient.GetStream();
 
@@ -263,6 +326,7 @@ namespace V380Decoder.src
                 WriteUInt32LE(cmd301, 79, 1); //unknown23
             }
 
+            ct.ThrowIfCancellationRequested();
             if (!SendData(streamStream, cmd301))
             {
                 Console.Error.WriteLine("[STREAM] login failed send request");
@@ -270,7 +334,8 @@ namespace V380Decoder.src
             }
 
             var resp401 = CameraStreamProtocol.ReadReply(streamStream,
-                CameraStreamProtocol.StreamReplyMinimum, CameraStreamProtocol.StreamReplyMaximum);
+                CameraStreamProtocol.StreamReplyMinimum, CameraStreamProtocol.StreamReplyMaximum,
+                cancellationToken: ct);
 
             if (resp401 == null || resp401.Length < 8)
             {
@@ -285,7 +350,8 @@ namespace V380Decoder.src
             }
 
             int result = (int)ReadUInt32LE(resp401, 4);
-            if (result == -11 || result == -12)
+            // Firmware may report negative errors other than -11 and -12.
+            if (result < 0)
             {
                 Console.Error.WriteLine($"[STREAM] login failed result={result}");
                 return false;
@@ -334,7 +400,7 @@ namespace V380Decoder.src
             ResetAudioDecoder();
 
             if (deviceVersion > 30) GenerateMediaKey(authTicket);
-            Console.Error.WriteLine($"[STREAM] login OK communicationVersion={communicationVersion}");
+            Console.Error.WriteLine($"[STREAM] login OK communicationVersion={communicationVersion} responseBytes={resp401.Length}");
             return true;
         }
 
@@ -343,11 +409,16 @@ namespace V380Decoder.src
             Console.Error.WriteLine($"[STREAM] starting stream...");
             lock (streamSendLock)
             {
-                streamReady = false;
+                if (!streamLoginAccepted || streamStream == null) return false;
+                if (streamReady) return true;
                 flowControl = null;
                 bool extended = CameraStreamProtocol.RequiresFlowControl(deviceVersion, communicationVersion);
                 if (!CameraStreamProtocol.Start(payload => SendData(streamStream, payload), extended))
+                {
+                    needReconnect = true;
+                    CloseStream();
                     return false;
+                }
                 flowControl = extended ? new StreamFlowControl() : null;
                 streamReady = true;
                 needReconnect = false;
@@ -377,16 +448,12 @@ namespace V380Decoder.src
                 {
                     if (needReconnect)
                     {
-                        Console.Error.WriteLine($"[STREAM] lost, reconnecting... ");
-                        if (!StreamLogin()) break;
-                        if (!StartStream()) break;
-                        videoAssembler.Discard();
-                        audioAssembler.Discard();
-                        needReconnect = false;
+                        Console.Error.WriteLine("[STREAM] lost; requesting fresh authentication.");
+                        break;
                     }
 
                     // 12-byte fragment header
-                    if (ReadExact(streamStream, header12, 0, 12) < 12) continue;
+                    if (!ReadExact(streamStream, header12, 0, 12, ct)) continue;
 
                     if (header12[0] != 0x7F)
                     {
@@ -406,7 +473,7 @@ namespace V380Decoder.src
                     }
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
-                    if (ReadExact(streamStream, payloadBuf, 0, payLen) < payLen) continue;
+                    if (!ReadExact(streamStream, payloadBuf, 0, payLen, ct)) continue;
 
                     // Count complete, valid transport fragments regardless of the
                     // output mode, including audio and unknown media types.
@@ -446,13 +513,19 @@ namespace V380Decoder.src
                     Console.Error.WriteLine($"[FRAME] unknown type=0x{type:X2} len={payLen}");
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 Console.Error.WriteLine("[RECV] Operation cancelled");
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[RECV] {ex.Message}");
+            }
+            finally
+            {
+                videoAssembler.Discard();
+                audioAssembler.Discard();
+                CloseStream();
             }
         }
 
@@ -481,12 +554,16 @@ namespace V380Decoder.src
                 return;
             }
 
+            if (outputMode != OutputMode.Audio)
+                RecordSessionFrame();
+
             uint frameId = ReadUInt32LE(full, 0);
             ushort frameType = ReadUInt16LE(full, 4);
             ushort frameRate = ReadUInt16LE(full, 6);
             ulong timestamp = ReadUInt64LE(full, 8);
             bool isKeyframe = rawType is 0x00 or 0x28;
 
+            UpdateVideoInfo(payload, codec, frameRate, isKeyframe);
             snapshotManager.UpdateFrame(
                 payload, frameWidth, frameheight, isKeyframe, codec);
 
@@ -498,6 +575,8 @@ namespace V380Decoder.src
                 FrameRate = frameRate,
                 Timestamp = timestamp,
                 Codec = codec,
+                Width = frameWidth,
+                Height = frameheight,
                 Payload = payload
             };
 
@@ -576,6 +655,7 @@ namespace V380Decoder.src
 
             if (outputMode == OutputMode.Audio)
             {
+                RecordSessionFrame();
                 stdout?.Write(payload, 0, payload.Length);
                 stdout?.Flush();
                 return;
@@ -590,6 +670,12 @@ namespace V380Decoder.src
                 Timestamp = ReadUInt64LE(full, 8),
                 Payload = payload
             });
+        }
+
+        private void RecordSessionFrame()
+        {
+            if (sessionMediaFrames < ReconnectBackoff.HealthyFrameCount)
+                sessionMediaFrames++;
         }
 
         private bool RejectUnknownAudio(out byte[] payload)
@@ -755,6 +841,7 @@ namespace V380Decoder.src
             lock (streamSendLock)
             {
                 streamReady = false;
+                streamLoginAccepted = false;
                 flowControl = null;
                 streamStream?.Close();
                 streamClient?.Close();
@@ -763,27 +850,15 @@ namespace V380Decoder.src
             }
         }
 
-        int ReadExact(NetworkStream s, byte[] buf, int off, int cnt)
+        bool ReadExact(NetworkStream s, byte[] buf, int off, int cnt, CancellationToken ct)
         {
-            int tot = 0;
-            var deadline = DateTime.Now.AddSeconds(15);
-            while (tot < cnt)
-            {
-                if (DateTime.Now > deadline)
-                {
-                    needReconnect = true;
-                    return tot;
-                }
-                if (!s.DataAvailable)
-                {
-                    Thread.Sleep(10);
-                    continue;
-                }
-                int n = s.Read(buf, off + tot, cnt - tot);
-                if (n <= 0) break;
-                tot += n;
-            }
-            return tot;
+            ct.ThrowIfCancellationRequested();
+            if (s != null && CameraStreamProtocol.TryReadMediaExactly(s, buf, off, cnt, ct))
+                return true;
+
+            // The stream is no longer usable, even if some bytes were received.
+            needReconnect = true;
+            return false;
         }
 
         void WriteUInt32LE(byte[] b, int o, uint v) { b[o] = (byte)v; b[o + 1] = (byte)(v >> 8); b[o + 2] = (byte)(v >> 16); b[o + 3] = (byte)(v >> 24); }
@@ -883,7 +958,13 @@ namespace V380Decoder.src
             lock (streamSendLock)
             {
                 if (!streamReady || streamStream == null) return false;
-                return SendData(streamStream, payload);
+                if (SendData(streamStream, payload)) return true;
+
+                // A failed control/flow-control write invalidates this session and
+                // unblocks an outstanding media read. Run will authenticate again.
+                needReconnect = true;
+                CloseStream();
+                return false;
             }
         }
 

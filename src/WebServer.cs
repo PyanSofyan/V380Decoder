@@ -6,6 +6,9 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Xml;
+using Microsoft.AspNetCore.Http.Features;
+using System.Xml.Linq;
 
 namespace V380Decoder.src
 {
@@ -21,6 +24,11 @@ namespace V380Decoder.src
         private readonly string username;
         private readonly string password;
         private WebApplication app;
+        private readonly DigestAuthentication onvifDigest = new();
+        private readonly AuthenticationReplayCache onvifReplay = new();
+        private readonly OnvifClock onvifClock = new();
+        private readonly string advertisedHttpUrl, advertisedRtspUrl;
+        internal int BoundPort => new Uri(app.Urls.First()).Port;
         public WebServer(
             int httpPort,
             int rtspPort,
@@ -30,7 +38,9 @@ namespace V380Decoder.src
             bool enableMjpeg,
             bool secure,
             string username,
-            string password)
+            string password,
+            string advertisedHttpUrl = null,
+            string advertisedRtspUrl = null)
         {
             this.httpPort = httpPort;
             this.rtspPort = rtspPort;
@@ -41,6 +51,8 @@ namespace V380Decoder.src
             this.secure = secure;
             this.username = username;
             this.password = password;
+            this.advertisedHttpUrl = advertisedHttpUrl;
+            this.advertisedRtspUrl = advertisedRtspUrl;
         }
 
         public void Start()
@@ -65,30 +77,14 @@ namespace V380Decoder.src
                     var http = context.HttpContext;
 
                     var auth = http.Request.Headers.Authorization.ToString();
-
-                    if (string.IsNullOrEmpty(auth) ||
-                        !auth.StartsWith("Basic "))
+                    string target = http.Features.Get<IHttpRequestFeature>()?.RawTarget;
+                    if (string.IsNullOrEmpty(target)) target = http.Request.PathBase + http.Request.Path + http.Request.QueryString;
+                    if (!DigestAuthentication.VerifyBasic(auth, username, password) &&
+                        !onvifDigest.Verify(auth, http.Request.Method, target, username, password))
                     {
                         http.Response.StatusCode = 401;
-
-                        http.Response.Headers.WWWAuthenticate =
-                            @"Basic realm=""V380 Authentication""";
-
-                        return Results.Empty;
-                    }
-
-                    var encoded = auth["Basic ".Length..].Trim();
-
-                    var credential = Encoding.UTF8.GetString(
-                        Convert.FromBase64String(encoded));
-
-                    var parts = credential.Split(':', 2);
-
-                    if (parts.Length != 2 ||
-                        parts[0] != username ||
-                        parts[1] != password)
-                    {
-                        http.Response.StatusCode = 401;
+                        http.Response.Headers.Append("WWW-Authenticate", onvifDigest.Challenge());
+                        http.Response.Headers.Append("WWW-Authenticate", @"Basic realm=""V380 Authentication""");
                         return Results.Empty;
                     }
 
@@ -188,6 +184,9 @@ namespace V380Decoder.src
                 onvifGroup.MapPost("/onvif/media_service", async (HttpContext ctx) =>
                     await HandleOnvif(ctx));
 
+                onvifGroup.MapPost("/onvif/media2_service", async (HttpContext ctx) =>
+                    await HandleOnvif(ctx));
+
                 onvifGroup.MapPost("/onvif/ptz_service", async (HttpContext ctx) =>
                     await HandleOnvif(ctx));
 
@@ -195,35 +194,84 @@ namespace V380Decoder.src
                     await HandleOnvif(ctx));
             }
 
-            Task.Run(() => app.Run());
+            app.StartAsync().GetAwaiter().GetResult();
         }
 
-        private async Task HandleOnvif(HttpContext ctx)
+        internal async Task HandleOnvif(HttpContext ctx)
         {
-            string body = "";
-            using (var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8))
+            const int maximum = OnvifSoap.MaximumRequestBytes;
+            if (ctx.Request.ContentLength > maximum)
             {
-                body = await reader.ReadToEndAsync();
+                ctx.Response.StatusCode = 413;
+                return;
             }
-
-            string soapAction = ctx.Request.Headers["SOAPAction"].ToString();
-            string contentType = ctx.Request.Headers["Content-Type"].ToString();
-            var ctMatch = Regex.Match(contentType, @"action=""([^""]+)""", RegexOptions.IgnoreCase);
-            string rawAction = soapAction != "" ? soapAction
-                             : ctMatch.Success ? ctMatch.Groups[1].Value
-                             : "";
-
-            string action = rawAction.TrimEnd('/').Split('/').Last();
-            if (action.StartsWith("wsdl", StringComparison.OrdinalIgnoreCase) && action.Length > 4)
-                action = action.Substring(4);
-
-
-            string resp = OnvifHandler.Handle(action, body, ctx, client, httpPort, rtspPort, secure, username, password);
-
-            LogUtils.debug($"[ONVIF] response status={ctx.Response.StatusCode}");
-
-            ctx.Response.ContentType = "application/soap+xml; charset=utf-8";
-            await ctx.Response.WriteAsync(resp);
+            using var data = new MemoryStream();
+            byte[] buffer = new byte[8192];
+            while (true)
+            {
+                int read = await ctx.Request.Body.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, maximum + 1 - (int)data.Length)), ctx.RequestAborted);
+                if (read == 0) break;
+                data.Write(buffer, 0, read);
+                if (data.Length > maximum)
+                {
+                    ctx.Response.StatusCode = 413;
+                    return;
+                }
+            }
+            data.Position = 0;
+            using var reader = new StreamReader(data, Encoding.UTF8);
+            string body = await reader.ReadToEndAsync(ctx.RequestAborted);
+            OnvifSoap request;
+            try { request = new OnvifSoap(body); }
+            catch (XmlException)
+            {
+                ctx.Response.StatusCode = 400;
+                ctx.Response.ContentType = "application/soap+xml; charset=utf-8";
+                await ctx.Response.WriteAsync(OnvifSoap.Fault("InvalidArgVal", "Invalid SOAP request"));
+                Console.Error.WriteLine("[ONVIF] Invalid SOAP request status=400");
+                return;
+            }
+            ctx.Items[OnvifClock.ContextKey] = onvifClock;
+            ctx.Items[OnvifSoap.ReplayKey] = onvifReplay;
+            if (advertisedHttpUrl != null) ctx.Items[OnvifEndpoints.HttpKey] = advertisedHttpUrl;
+            if (advertisedRtspUrl != null) ctx.Items[OnvifEndpoints.RtspKey] = advertisedRtspUrl;
+            bool transportAuthenticated = false;
+            string authorization = ctx.Request.Headers.Authorization.ToString();
+            bool anonymous = request.IsAnonymousDiscovery;
+            if (secure && (authorization != "" || (!anonymous && request.UsernameToken == null)))
+            {
+                string target = ctx.Features.Get<IHttpRequestFeature>()?.RawTarget;
+                if (string.IsNullOrEmpty(target)) target = ctx.Request.PathBase + ctx.Request.Path + ctx.Request.QueryString;
+                transportAuthenticated = onvifDigest.Verify(authorization, ctx.Request.Method, target, username, password);
+                if (!transportAuthenticated)
+                {
+                    ctx.Response.StatusCode = 401;
+                    ctx.Response.Headers.WWWAuthenticate = onvifDigest.Challenge();
+                    Console.Error.WriteLine("[ONVIF] status=401 HTTP Digest challenge");
+                    return;
+                }
+            }
+            ctx.Response.ContentType = request.EnvelopeNamespace == OnvifSoap.Soap11 ? "text/xml; charset=utf-8" : "application/soap+xml; charset=utf-8";
+            string response = OnvifHandler.Authorize(request, ctx, secure, username, password, transportAuthenticated);
+            if (response == null && client != null && !client.StreamInfo.Known &&
+                request.Namespace is OnvifSoap.Media1 or OnvifSoap.Media2 &&
+                request.Action is "GetProfiles" or "GetProfile" or "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or "GetVideoEncoderConfigurationOptions" or "GetCompatibleVideoEncoderConfigurations" or "GetVideoSources" or "GetVideoSourceConfigurations" or "GetVideoSourceConfiguration" or "GetCompatibleVideoSourceConfigurations" or "GetStreamUri" or "GetSnapshotUri")
+            {
+                try { await client.VideoReady.WaitAsync(TimeSpan.FromSeconds(3), ctx.RequestAborted); }
+                catch (TimeoutException)
+                {
+                    ctx.Response.StatusCode = 503;
+                    response = OnvifSoap.Fault("ActionNotSupported", "Camera video format is not available yet; retry after the camera connects");
+                }
+            }
+            response ??= OnvifHandler.Dispatch(request, ctx, client, httpPort, rtspPort);
+            response = request.FormatResponse(response);
+            if (ctx.Response.StatusCode >= 400)
+                Console.Error.WriteLine($"[ONVIF] status={ctx.Response.StatusCode}");
+            else if (request.Action is "GetServices" or "GetProfiles" or "GetStreamUri")
+                Console.Error.WriteLine($"[ONVIF] {request.Action} status={ctx.Response.StatusCode}");
+            else LogUtils.debug($"[ONVIF] status={ctx.Response.StatusCode}");
+            await ctx.Response.WriteAsync(response);
         }
 
         public void Stop()
