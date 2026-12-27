@@ -291,12 +291,41 @@ def snapshot(api, reference):
 
 
 def stable_fields(container):
-    # Runtime addresses can change, so compare only configuration and state
-    # needed to prove that the planned container has not been replaced/edited.
-    return (container["Id"], container["Name"], container["Image"], container["Config"],
-            container["HostConfig"], container.get("Mounts"), container["State"].get("Status"),
-            container["State"].get("StartedAt"), container.get("RestartCount"),
-            container.get("NetworkSettings", {}).get("Networks"))
+    # Docker's inspect response does not guarantee mount order (mounts are
+    # collected from a map). Aliases, links and generated DNS names are also
+    # unordered. Compare complete values, not the incidental collection order.
+    mounts = sorted(container.get("Mounts") or [], key=lambda m: m["Destination"])
+    networks = copy.deepcopy(container.get("NetworkSettings", {}).get("Networks") or {})
+    for endpoint in networks.values():
+        for key in ("Aliases", "Links", "DNSNames"):
+            if key in endpoint:
+                endpoint[key] = sorted(endpoint[key] or [])
+
+    # Keep all other values, including runtime network IDs/addresses, intact:
+    # an externally reconnected network or restarted container still requires
+    # a new preview rather than applying a stale recreation plan.
+    return {"Id": container["Id"], "Name": container["Name"], "Image": container["Image"],
+            "Config": container["Config"], "HostConfig": container["HostConfig"],
+            "Mounts": mounts, "State.Status": container["State"].get("Status"),
+            "State.StartedAt": container["State"].get("StartedAt"),
+            "RestartCount": container.get("RestartCount"), "NetworkSettings.Networks": networks}
+
+
+def require_unchanged(original, current):
+    before, after = stable_fields(original), stable_fields(current)
+    changed = [key for key in before if before[key] != after[key]]
+    if changed:
+        # Field names are useful diagnostics without exposing passwords,
+        # environment variables, container arguments or arbitrary values.
+        raise RecreateError(f"{name_of(original)}: configuration changed since preview "
+                            f"({', '.join(changed)}); rerun preview")
+
+
+def require_same_snapshot(old, originals, current_old, current):
+    if current_old != old or [o["Id"] for o in current] != [o["Id"] for o in originals]:
+        raise RecreateError("Container selection changed; rerun preview")
+    for original, updated in zip(originals, current):
+        require_unchanged(original, updated)
 
 
 def verify_layout(original, new, api):
@@ -355,8 +384,7 @@ def recreate(api, originals, image, seconds, publish, *, remove_backups=False):
     try:
         for obj, (config, extras) in prepared:
             name, ident = name_of(obj), obj["Id"]
-            if stable_fields(api.inspect(ident)) != stable_fields(obj):
-                raise RecreateError(f"{name}: configuration changed since preview")
+            require_unchanged(obj, api.inspect(ident))
             backup = f"v380backup-{token}-{name}"
             if api.find(backup):
                 raise RecreateError("Backup name collision")
@@ -502,8 +530,7 @@ def main():
 
 def apply(api, git, docker, old, originals, reference, tag, seconds, remove_backups):
     current_old, current = snapshot(api, reference)
-    if current_old != old or [stable_fields(o) for o in current] != [stable_fields(o) for o in originals]:
-        raise RecreateError("Container selection or configuration changed; rerun preview")
+    require_same_snapshot(old, originals, current_old, current)
     update_source(git)
     with tempfile.TemporaryDirectory(prefix="v380-build-") as tmp:
         iid = Path(tmp) / "image-id"
@@ -518,8 +545,7 @@ def apply(api, git, docker, old, originals, reference, tag, seconds, remove_back
         return
     # Detect selection/state/settings changes during the Git/build phase.
     current_old, current = snapshot(api, reference)
-    if current_old != old or [stable_fields(o) for o in current] != [stable_fields(o) for o in originals]:
-        raise RecreateError("Container selection or configuration changed during build; rerun preview")
+    require_same_snapshot(old, originals, current_old, current)
     recreate(api, originals, new, seconds, lambda: docker("image", "tag", new, tag),
              remove_backups=remove_backups)
 

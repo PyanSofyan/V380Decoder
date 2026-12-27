@@ -163,6 +163,50 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(r.RecreateError):
                 self.build()
 
+    def test_snapshot_ignores_docker_inspect_collection_order(self):
+        self.original["Mounts"] = [
+            {"Type": "volume", "Name": "first", "Destination": "/first", "RW": True},
+            {"Type": "volume", "Name": "second", "Destination": "/second", "RW": False},
+            {"Type": "bind", "Source": "/host", "Destination": "/bind", "RW": True},
+        ]
+        self.original["NetworkSettings"]["Networks"]["bridge"].update(
+            Aliases=["camera", "alias"], DNSNames=["camera", "abc"], Links=["a:x", "b:y"])
+        reordered = copy.deepcopy(self.original)
+        reordered["Mounts"].reverse()
+        endpoint = reordered["NetworkSettings"]["Networks"]["bridge"]
+        for key in ("Aliases", "DNSNames", "Links"):
+            endpoint[key].reverse()
+        expected = copy.deepcopy(self.original)
+        self.assertEqual(r.stable_fields(self.original), r.stable_fields(reordered))
+        self.assertEqual(self.original, expected)  # Normalization must not mutate inspect data.
+
+    def test_snapshot_detects_real_configuration_changes(self):
+        self.original["Mounts"] = [
+            {"Type": "volume", "Name": "first", "Destination": "/first", "RW": True}]
+        self.original["NetworkSettings"]["Networks"]["bridge"]["Aliases"] = ["camera"]
+        for field in ("mount_source", "mount_readonly", "network_alias", "network_id",
+                      "static_ip", "environment", "restart_policy", "started_at"):
+            changed = copy.deepcopy(self.original)
+            endpoint = changed["NetworkSettings"]["Networks"]["bridge"]
+            if field == "mount_source":
+                changed["Mounts"][0]["Name"] = "different-volume"
+            elif field == "mount_readonly":
+                changed["Mounts"][0]["RW"] = False
+            elif field == "network_alias":
+                endpoint["Aliases"] = ["different"]
+            elif field == "network_id":
+                endpoint["NetworkID"] = "another-network"
+            elif field == "static_ip":
+                endpoint["IPAMConfig"] = {"IPv4Address": "10.1.1.2"}
+            elif field == "environment":
+                changed["Config"]["Env"] = ["SECRET=changed"]
+            elif field == "restart_policy":
+                changed["HostConfig"]["RestartPolicy"]["Name"] = "no"
+            elif field == "started_at":
+                changed["State"]["StartedAt"] = "changed"
+            with self.subTest(field=field):
+                self.assertNotEqual(r.stable_fields(self.original), r.stable_fields(changed))
+
     def test_layout_mismatch_is_rejected(self):
         after = copy.deepcopy(self.original)
         self.original["Mounts"] = [{"Type": "volume", "Name": "existing", "Destination": "/data"}]
@@ -229,6 +273,16 @@ class TransactionTests(unittest.TestCase):
         api = FakeDocker(self.a, self.b)
         r.recreate(api, [self.a, self.b], NEW, 0, self.publish, remove_backups=True)
         self.assertEqual(set(api.objects), {"new-1", "new-2"})
+
+    def test_preflight_rejects_changed_secret_without_logging_value(self):
+        api = FakeDocker(self.a, self.b)
+        api.objects[self.a["Id"]]["Config"]["Env"] = ["SECRET=new-private-value"]
+        with self.assertRaises(r.RecreateError) as err:
+            r.recreate(api, [self.a, self.b], NEW, 0, self.publish)
+        self.assertIn("Config", str(err.exception))
+        self.assertNotIn("new-private-value", str(err.exception))
+        self.assertEqual(api.actions, [])
+        self.publish.assert_not_called()
 
     def test_preflight_validates_all_before_mutation(self):
         self.b["HostConfig"]["AutoRemove"] = True
