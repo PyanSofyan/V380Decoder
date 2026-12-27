@@ -8,6 +8,7 @@ namespace V380Decoder.src
     [JsonSerializable(typeof(ProblemDetails))]
     [JsonSerializable(typeof(StatusResponse))]
     [JsonSerializable(typeof(QualityResponse))]
+    [JsonSerializable(typeof(CameraMetricsSnapshot))]
     internal partial class AppJsonSerializerContext : JsonSerializerContext
     {
     }

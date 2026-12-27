@@ -112,6 +112,31 @@ public class RtspStreamingTests
         Assert.DoesNotContain("H265", h264Sdp);
     }
 
+    [Fact]
+    public async Task SubscriberMetricsDistinguishIdleTcpVideoAndUdpAudio()
+    {
+        var server = new RtspServer(0, false, "", "");
+        server.Start();
+        try
+        {
+            using var video = new TcpClient();
+            using var audio = new TcpClient();
+            using var idle = new TcpClient();
+            foreach (var client in new[] { video, audio, idle })
+                await client.ConnectAsync(IPAddress.Loopback, server.BoundPort);
+            await Request(idle.GetStream(), "OPTIONS rtsp://localhost/live RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+            await Request(video.GetStream(), "SETUP rtsp://localhost/live/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n");
+            await Request(audio.GetStream(), "SETUP rtsp://localhost/live/trackID=1 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port=40000-40001\r\n\r\n");
+            Assert.Equal((3, 0, 0, 0, 0, 0), server.GetSubscriberMetrics());
+            await Request(video.GetStream(), "PLAY rtsp://localhost/live RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+            await Request(audio.GetStream(), "PLAY rtsp://localhost/live RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+            Assert.True(SpinWait.SpinUntil(() => server.GetSubscriberMetrics() == (3, 2, 0, 1, 1, 1), TimeSpan.FromSeconds(3)));
+            await Request(audio.GetStream(), "TEARDOWN rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n");
+            Assert.True(SpinWait.SpinUntil(() => server.GetSubscriberMetrics() == (2, 1, 0, 1, 0, 0), TimeSpan.FromSeconds(3)));
+        }
+        finally { server.Dispose(); }
+    }
+
     private static async Task Request(NetworkStream stream, string request)
     {
         await stream.WriteAsync(Encoding.ASCII.GetBytes(request));

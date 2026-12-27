@@ -18,7 +18,7 @@ namespace V380Decoder.src
         private volatile bool videoSetup, audioSetup;
         private int closed;
         private readonly DigestAuthentication digest = new();
-        private UdpTransport videoUdp, audioUdp;
+        private volatile UdpTransport videoUdp, audioUdp;
         internal volatile bool CompatibilityVideo;
 
         // interleaved channels negotiated in SETUP
@@ -33,6 +33,14 @@ namespace V380Decoder.src
         private uint videoRtpClock, audioRtpClock;
 
         public event Action OnClose;
+
+        internal (bool Playing, bool Compatibility, bool Video, bool Audio, bool Udp) SubscriberMetrics()
+        {
+            bool active = playing;
+            bool video = active && videoSetup, audio = active && audioSetup;
+            return (active, active && CompatibilityVideo, video, audio,
+                (video && videoUdp != null) || (audio && audioUdp != null));
+        }
 
         public RtspSession(int id, TcpClient tcp, RtspServer server, bool secure = false)
         {

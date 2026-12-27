@@ -57,6 +57,10 @@ public class AudioPipelineTests
             _ => legacy[16..]
         };
         Assert.Equal(expected.Concat(tail).ToArray(), stdout.ToArray());
+        var metrics = client.GetMetrics("Test", null, 8080, 8554);
+        Assert.Equal(stdout.Length, metrics.audio_bytes_total);
+        Assert.Equal(format == AudioOutputFormat.Native ? 1 : 2, metrics.audio_frames_total);
+        Assert.Equal(format == AudioOutputFormat.Native ? 2 : 1, metrics.audio_skipped_frames_total);
     }
 
     [Fact]
@@ -69,6 +73,9 @@ public class AudioPipelineTests
         client.HandleAudioFrame(0x16, frame, false, OutputMode.Video, null, stdout);
         client.HandleAudioFrame(0x16, AudioPayloadDecoderTests.WithId(frame, 2), false, OutputMode.Video, null, stdout);
         Assert.Empty(stdout.ToArray());
+        var metrics = client.GetMetrics("Test", null, 8080, 8554);
+        Assert.Equal(0, metrics.audio_frames_total);
+        Assert.Equal(0, metrics.audio_skipped_frames_total);
         // The skipped frames must not have primed the decoder.
         client.HandleAudioFrame(0x16, AudioPayloadDecoderTests.WithId(frame, 3), false, OutputMode.Audio, null, stdout);
         Assert.Empty(stdout.ToArray());

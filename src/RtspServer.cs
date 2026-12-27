@@ -46,6 +46,22 @@ namespace V380Decoder.src
             AudioCodec = audioCodec;
         }
 
+        internal (int Total, int Playing, int Compatibility, int Video, int Audio, int Udp) GetSubscriberMetrics()
+        {
+            var active = sessions.Values;
+            int playing = 0, compatibility = 0, video = 0, audio = 0, udp = 0;
+            foreach (var session in active)
+            {
+                var state = session.SubscriberMetrics();
+                if (state.Playing) playing++;
+                if (state.Compatibility) compatibility++;
+                if (state.Video) video++;
+                if (state.Audio) audio++;
+                if (state.Udp) udp++;
+            }
+            return (active.Count, playing, compatibility, video, audio, udp);
+        }
+
         public bool IsSecure => secure;
         public string Username => username;
         public string Password => password;

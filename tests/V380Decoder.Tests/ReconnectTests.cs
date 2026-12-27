@@ -75,6 +75,15 @@ public class ReconnectTests
             stop.Cancel();
             await run.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(client.PtzRight());
+            var metrics = client.GetMetrics("Test", null, 8080, 8554);
+            Assert.Equal(2, metrics.connection_attempts_total);
+            Assert.Equal(2, metrics.auth_attempts_total);
+            Assert.Equal(1, metrics.reconnect_attempts_total);
+            Assert.Equal(2, metrics.stream_starts_total);
+            Assert.Equal(1, metrics.receive_errors_total);
+            Assert.Equal(0, metrics.stream_login_failures_total);
+            Assert.Equal(0, metrics.stream_connected);
+            Assert.Equal("stopped", metrics.connection_state);
             // Cancellation closes the active socket without waiting for a media packet.
             Assert.Equal(0, await second.GetStream().ReadAsync(new byte[1])
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
