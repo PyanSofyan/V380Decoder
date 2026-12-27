@@ -137,6 +137,7 @@ camera format, so logs from additional models are welcome.
 | `--ffmpeg-path` | bundled/system | No | Explicit FFmpeg executable path (also `V380_FFMPEG_PATH`) |
 | `--rtsp-port` | `8554` | No | RTSP server port |
 | `--http-port` | `8080` | No | Web server port (for ONVIF/API) |
+| `--camera-name` | `V380` | No | Advertised camera name (ONVIF discovery, profiles and RTSP SDP) |
 | `--secure` | `false` | No | Enable authentication for ONVIF, RTSP and API. Uses the same username and password as the V380 camera |
 | `--debug` | `false` | No | Enable debug logging |
 | `--discover` | `false` | No | Discover camera |
@@ -251,6 +252,25 @@ received video, including HEVC SPS dimensions.
 clock and time-zone metadata; they never change the host or camera clock.
 Manual time advances from the requested UTC time, and NTP mode follows
 the host UTC clock. These settings reset when the bridge restarts.
+
+Each decoder instance can advertise a custom name, for example
+`--camera-name "Вход"` in the container arguments. Names must contain 1–64
+UTF-16 code units after trimming and cannot contain control characters, line
+separators, invalid XML characters or the names `.` and `..`; a name cannot
+start with `--` in the CLI. Names are advertised in ONVIF discovery
+and GetScopes, media profiles and RTSP SDP; the sub profile has a distinct
+` Sub` suffix (the prefix is shortened if necessary to stay within the ONVIF
+64-character name limit). The default retains the existing `V380 Live` / `V380 Sub`
+profile names. The name does not change device identity, profile tokens or URLs.
+
+For recorders that query OSD, the decoder also exposes a read-only title via
+Media1/Media2 `GetOSDs`, Media1 `GetOSD` and `GetOSDOptions`. Both profile
+slots share the title because they share the video source. This is metadata
+only: it does not draw text into the video or accept OSD write operations.
+Full ONVIF OSD support is not advertised, because the required write and
+rendering operations are not implemented. Recorders that require that full
+capability may not query the title. Successful reads are logged without the
+name or credentials. Actual NVR display behavior depends on the client.
 
 For Dahua or another NVR, enable `--enable-onvif` and add the **decoder
 server's IP and HTTP port** as an ONVIF device. Use the camera credentials

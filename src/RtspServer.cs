@@ -10,6 +10,7 @@ namespace V380Decoder.src
         private readonly bool secure;
         private readonly string username;
         private readonly string password;
+        private readonly string cameraName;
         private TcpListener listener;
         private Thread acceptThread;
         private volatile bool running;
@@ -34,12 +35,13 @@ namespace V380Decoder.src
 
         public RtspAudioCodec AudioCodec { get; }
 
-        public RtspServer(int port, bool secure, string username, string password, RtspAudioCodec audioCodec = RtspAudioCodec.Pcma)
+        public RtspServer(int port, bool secure, string username, string password, RtspAudioCodec audioCodec = RtspAudioCodec.Pcma, string cameraName = null)
         {
             this.port = port;
             this.username = username;
             this.password = password;
             this.secure = secure;
+            this.cameraName = CameraName.Validate(cameraName);
             _ = RtspAudio.PayloadType(audioCodec);
             AudioCodec = audioCodec;
         }
@@ -171,14 +173,14 @@ namespace V380Decoder.src
             }
         }
 
-        internal string Describe(bool compatible)
+        internal string Describe(bool compatible, bool sub = false)
         {
             if (!compatible)
             {
                 lock (sdpLock)
                 {
                     if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
-                    return BuildSdp();
+                    return BuildSdp(sub);
                 }
             }
             H264CompatibilityStream encoder;
@@ -192,11 +194,11 @@ namespace V380Decoder.src
                     info = videoInfo;
                 }
                 if (!info.Known) throw new IOException("Camera video is not ready");
-                if (info.Codec == VideoCodec.H264) return BuildSdp();
+                if (info.Codec == VideoCodec.H264) return BuildSdp(sub);
                 if (compatibility == null || compatibility.Completion.IsCompleted)
                 {
                     StopCompatibility();
-                    compatibilitySdp = new RtspServer(0, false, "", "", AudioCodec);
+                    compatibilitySdp = new RtspServer(0, false, "", "", AudioCodec, cameraName);
                     var cache = compatibilitySdp;
                     compatibility = new H264CompatibilityStream(info, frame =>
                     {
@@ -213,7 +215,7 @@ namespace V380Decoder.src
                 description = compatibilitySdp;
             }
             encoder.Ready.WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
-            return description.BuildSdp();
+            return description.BuildSdp(sub);
         }
 
         private void StopCompatibility()
@@ -232,7 +234,7 @@ namespace V380Decoder.src
             AnnexB.Parse(data, codec, callback);
         }
 
-        public string BuildSdp()
+        public string BuildSdp(bool sub = false)
         {
             string videoDescription;
             lock (sdpLock)
@@ -286,7 +288,7 @@ namespace V380Decoder.src
             return
                 "v=0\r\n" +
                 "o=- 1 1 IN IP4 0.0.0.0\r\n" +
-                "s=V380 Live\r\n" +
+                $"s={CameraName.ProfileName(cameraName, sub)}\r\n" +
                 "t=0 0\r\n" +
                 "a=recvonly\r\na=control:*\r\n" +
                 videoDescription +

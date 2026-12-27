@@ -49,9 +49,10 @@ if (args.Length > 0)
     int httpPort = ArgParser.GetArg(args, "--http-port", 8080);
     bool secure = ArgParser.GetArg(args, "--secure", false);
     bool debug = ArgParser.GetArg(args, "--debug", false);
-    string onvifUrl, advertisedRtspUrl;
+    string onvifUrl, advertisedRtspUrl, cameraName;
     try
     {
+        cameraName = CameraName.Parse(args);
         FFmpegResolver.Configure(ArgParser.GetArg(args, "--ffmpeg-path", Environment.GetEnvironmentVariable("V380_FFMPEG_PATH") ?? ""));
         onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
         advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
@@ -133,7 +134,8 @@ if (args.Length > 0)
             secure,
             username,
             password,
-            rtspAudioCodec);
+            rtspAudioCodec,
+            cameraName);
         rtsp.Start();
 
         webServer = new(
@@ -147,14 +149,15 @@ if (args.Length > 0)
             username,
             password,
             onvifUrl,
-            advertisedRtspUrl);
+            advertisedRtspUrl,
+            cameraName);
         webServer.Start();
     }
 
     OnvifDiscovery onvifDiscovery = null;
     if (enableOnvif && outputMode == OutputMode.Rtsp)
     {
-        onvifDiscovery = new(httpPort, client.GetDeviceId(), onvifUrl);
+        onvifDiscovery = new(httpPort, client.GetDeviceId(), onvifUrl, cameraName);
         onvifDiscovery.Start();
     }
 
@@ -241,6 +244,7 @@ OUTPUT OPTIONS:
                          Example: --rtsp-port 8554
 
 SERVER OPTIONS:
+  --camera-name <text>   Advertised camera name for ONVIF and RTSP (default: V380)
   --enable-api           Enable web API server (default: false)
                          Provides REST API and web UI for camera control
   
