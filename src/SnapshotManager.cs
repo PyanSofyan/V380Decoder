@@ -52,6 +52,19 @@ public sealed class SnapshotManager : IDisposable
         }
     }
 
+    internal void ResetStream()
+    {
+        lock (state)
+        {
+            codecKnown = false;
+            vps = sps = pps = keyframe = cachedJpeg = null;
+            generation++;
+            awaitingKeyframe = true;
+            // Wake the worker to stop an idle process from the previous stream.
+            queue.Writer.TryWrite(new(Array.Empty<byte>(), codec, false, true, generation));
+        }
+    }
+
     public void UpdateFrame(byte[] frame, int width, int height, bool isIFrame, VideoCodec value)
     {
         if (ffmpeg?.Snapshots != true || Volatile.Read(ref disposed) != 0) return;
@@ -191,7 +204,15 @@ public sealed class SnapshotManager : IDisposable
         {
             await foreach (DecodeFrame frame in queue.Reader.ReadAllAsync(stop.Token))
             {
-                lock (state) { if (frame.Generation != generation || !mjpegActive) continue; }
+                long currentGeneration;
+                bool current;
+                lock (state)
+                {
+                    currentGeneration = generation;
+                    current = frame.Generation == generation && mjpegActive;
+                }
+                if (activePipe != null && activePipe.Generation != currentGeneration) await StopPipe();
+                if (!current || frame.Data.Length == 0) continue;
                 try
                 {
                     if (activePipe == null || activePipe.Generation != frame.Generation || activePipe.Process.HasExited || activePipe.Output.IsCompleted || frame.Restart)

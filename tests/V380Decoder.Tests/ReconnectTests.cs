@@ -69,7 +69,7 @@ public class ReconnectTests
             }
 
             using var second = await listener.AcceptTcpClientAsync(ct);
-            await CompleteStreamLogin(second, source, 200, 20, ct);
+            await CompleteStreamLogin(second, source, 200, 20, ct, extendedFlags: false);
             // Flow-control state must restart with the new connection.
             await CheckFlowControl(second, ct);
             stop.Cancel();
@@ -153,7 +153,7 @@ public class ReconnectTests
             using (var auth = await listener.AcceptTcpClientAsync(ct))
                 await RespondToAuth(auth, 1001, 200, 20, ct);
             using var second = await listener.AcceptTcpClientAsync(ct);
-            await CompleteStreamLogin(second, SourceStream.Lan, 200, 20, ct);
+            await CompleteStreamLogin(second, SourceStream.Lan, 200, 20, ct, extendedFlags: false);
             stop.Cancel();
             await run.WaitAsync(TimeSpan.FromSeconds(3));
         }
@@ -266,6 +266,139 @@ public class ReconnectTests
         }
     }
 
+    [Theory]
+    [InlineData(SourceStream.Lan)]
+    [InlineData(SourceStream.Cloud)]
+    public async Task QualityChangeClosesStreamAndAuthenticatesWithFreshTicket(SourceStream source)
+    {
+        using var listener = NewListener();
+        using var client = NewClient(listener, source);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = stop.Token;
+        var run = Task.Run(() => client.RunConnectionLoop(null, ct));
+        try
+        {
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 100, 10, ct, anyka: true);
+            using var first = await listener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(first, source, 100, 10, ct, CameraQuality.Hd);
+            Assert.False(client.RequestQuality(CameraQuality.Hd));
+            Assert.True(client.RequestQuality(CameraQuality.Sd));
+            Assert.False(client.RequestQuality(CameraQuality.Sd));
+            Assert.Equal(new QualityResponse("sd", null), client.GetQualityState());
+            Assert.Equal(0, await first.GetStream().ReadAsync(new byte[1], ct));
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 200, 20, ct, anyka: true);
+            using var second = await listener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(second, source, 200, 20, ct, CameraQuality.Sd);
+            await CheckFlowControl(second, ct);
+            Assert.Equal(new QualityResponse("sd", "sd"), client.GetQualityState());
+            Assert.False(client.RequestQuality(CameraQuality.Sd));
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Null(client.GetQualityState().ConnectedQuality);
+        }
+        finally
+        {
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(6));
+        }
+    }
+
+    [Theory]
+    [InlineData(SourceStream.Lan)]
+    [InlineData(SourceStream.Cloud)]
+    public async Task ControlOnlyStartupTriggersOneLegacyAttemptThenResumesExtended(SourceStream source)
+    {
+        using var listener = NewListener();
+        using var client = NewClient(listener, source);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = stop.Token;
+        var run = Task.Run(() => client.RunConnectionLoop(null, ct, initialMediaTimeoutMilliseconds: 1500));
+        try
+        {
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 100, 10, ct);
+            using (var first = await listener.AcceptTcpClientAsync(ct))
+            {
+                await CompleteStreamLogin(first, source, 100, 10, ct);
+                // Valid control fragments are not media and must not satisfy the startup deadline.
+                await CheckFlowControl(first, ct);
+                Assert.Equal(0, await first.GetStream().ReadAsync(new byte[1], ct)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(6)));
+            }
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 200, 20, ct);
+            using (var legacy = await listener.AcceptTcpClientAsync(ct))
+            {
+                await CompleteStreamLogin(legacy, source, 200, 20, ct, extendedFlags: false);
+                await CheckFlowControl(legacy, ct);
+                Assert.Equal(0, await legacy.GetStream().ReadAsync(new byte[1], ct)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(6)));
+            }
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 300, 30, ct);
+            using var third = await listener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(third, source, 300, 30, ct);
+        }
+        finally
+        {
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(6));
+        }
+    }
+
+    [Theory]
+    [InlineData(SourceStream.Lan)]
+    [InlineData(SourceStream.Cloud)]
+    public async Task ProductiveLegacyAttemptDisablesStartupDeadlineAndSurvivesQualityChange(SourceStream source)
+    {
+        using var listener = NewListener();
+        using var client = NewClient(listener, source);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = stop.Token;
+        var run = Task.Run(() => client.RunConnectionLoop(null, ct, initialMediaTimeoutMilliseconds: 2000));
+        try
+        {
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 100, 10, ct);
+            using (var first = await listener.AcceptTcpClientAsync(ct))
+            {
+                await CompleteStreamLogin(first, source, 100, 10, ct);
+                Assert.Equal(0, await first.GetStream().ReadAsync(new byte[1], ct)
+                    .AsTask().WaitAsync(TimeSpan.FromSeconds(6)));
+            }
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 200, 20, ct);
+            using var legacy = await listener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(legacy, source, 200, 20, ct, extendedFlags: false);
+
+            // Synthetic unencrypted H.264 keyframe; no camera capture content.
+            byte[] video = new byte[12 + 16 + 8];
+            video[0] = 0x7f;
+            video[3] = 1;
+            video[7] = 24;
+            byte[] nal = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x55];
+            nal.CopyTo(video, 28);
+            await legacy.GetStream().WriteAsync(video, ct);
+            await CheckFlowControl(legacy, ct, count: 29, expectedAck: 30);
+            await Task.Delay(2500, ct);
+            await CheckFlowControl(legacy, ct, expectedAck: 60);
+
+            Assert.True(client.RequestQuality(CameraQuality.Sd));
+            Assert.Equal(0, await legacy.GetStream().ReadAsync(new byte[1], ct));
+            using (var auth = await listener.AcceptTcpClientAsync(ct))
+                await RespondToAuth(auth, 1001, 300, 30, ct);
+            using var third = await listener.AcceptTcpClientAsync(ct);
+            await CompleteStreamLogin(third, source, 300, 30, ct, CameraQuality.Sd, extendedFlags: false);
+        }
+        finally
+        {
+            stop.Cancel();
+            await run.WaitAsync(TimeSpan.FromSeconds(6));
+        }
+    }
+
     private static TcpListener NewListener()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -278,7 +411,7 @@ public class ReconnectTests
             source, OutputMode.Rtsp, false);
 
     private static async Task RespondToAuth(TcpClient camera, uint result, uint ticket, uint session,
-        CancellationToken ct)
+        CancellationToken ct, bool anyka = false)
     {
         var stream = camera.GetStream();
         Assert.Equal(1167u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(stream, 520, ct)));
@@ -286,13 +419,14 @@ public class ReconnectTests
         BinaryPrimitives.WriteUInt32LittleEndian(response, 1168);
         BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(4), result);
         response[12] = 31;
+        if (anyka) { response[21] = 1; response[23] = 1; }
         BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(13), ticket);
         BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(17), session);
         await stream.WriteAsync(response, ct);
     }
 
     private static async Task CompleteStreamLogin(TcpClient camera, SourceStream source, uint ticket,
-        uint session, CancellationToken ct)
+        uint session, CancellationToken ct, CameraQuality quality = CameraQuality.Hd, bool extendedFlags = true)
     {
         var media = camera.GetStream();
         byte[] request = await ReadBytes(media, 256, ct);
@@ -301,6 +435,10 @@ public class ReconnectTests
         Assert.Equal(ticket, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(ticketOffset)));
         if (source == SourceStream.Cloud)
             Assert.Equal(session, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(70)));
+        Assert.Equal((uint)quality, BinaryPrimitives.ReadUInt32LittleEndian(request.AsSpan(source == SourceStream.Lan ? 26 : 74)));
+        int flagsOffset = source == SourceStream.Lan ? 30 : 88;
+        Assert.Equal(extendedFlags ? new byte[] { 1, 1, 1 } : new byte[] { 0, 0, 0 },
+            request[flagsOffset..(flagsOffset + 3)]);
 
         byte[] response = new byte[32];
         BinaryPrimitives.WriteUInt32LittleEndian(response, 401);
@@ -310,11 +448,11 @@ public class ReconnectTests
         Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 16, ct)));
     }
 
-    private static async Task CheckFlowControl(TcpClient camera, CancellationToken ct)
+    private static async Task CheckFlowControl(TcpClient camera, CancellationToken ct, int count = 30, ushort expectedAck = 30)
     {
         var media = camera.GetStream();
-        byte[] fragments = new byte[30 * 13];
-        for (int i = 0; i < 30; i++)
+        byte[] fragments = new byte[count * 13];
+        for (int i = 0; i < count; i++)
         {
             int offset = i * 13;
             fragments[offset] = 0x7F;
@@ -325,7 +463,7 @@ public class ReconnectTests
         await media.WriteAsync(fragments, ct);
         var ack = await ReadBytes(media, 16, ct);
         Assert.Equal(0x138Du, BinaryPrimitives.ReadUInt32LittleEndian(ack));
-        Assert.Equal((ushort)30, BinaryPrimitives.ReadUInt16LittleEndian(ack.AsSpan(4)));
+        Assert.Equal(expectedAck, BinaryPrimitives.ReadUInt16LittleEndian(ack.AsSpan(4)));
     }
 
     private static async Task<byte[]> ReadBytes(NetworkStream stream, int length, CancellationToken ct)

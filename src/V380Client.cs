@@ -22,6 +22,40 @@ namespace V380Decoder.src
         private readonly bool enableMjpeg;
         private uint authTicket, sessionId;
         private ushort deviceVersion, communicationVersion;
+        private readonly object qualityLock = new();
+        private CameraQuality requestedQuality;
+        private CameraQuality? connectedQuality;
+        private CancellationTokenSource qualityAttempt;
+
+        internal QualityResponse GetQualityState()
+        {
+            lock (qualityLock)
+                return new(CameraQualityOption.Name(requestedQuality),
+                    connectedQuality.HasValue ? CameraQualityOption.Name(connectedQuality.Value) : null);
+        }
+
+        internal bool RequestQuality(CameraQuality quality)
+        {
+            _ = CameraQualityOption.Name(quality);
+            lock (qualityLock)
+            {
+                if (quality == requestedQuality) return false;
+                requestedQuality = quality;
+                connectedQuality = null;
+                qualityAttempt?.Cancel();
+                return true;
+            }
+        }
+
+        private void ResetQualityMedia(RtspServer rtsp)
+        {
+            frameWidth = 1280;
+            frameheight = 720;
+            Volatile.Write(ref videoReady, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            Volatile.Write(ref streamInfo, new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12, false));
+            snapshotManager.ResetStream();
+            rtsp?.ResetForQualityChange();
+        }
         private int frameWidth = 1280;
         private int frameheight = 720;
         private byte[] aesKey = new byte[16];
@@ -35,9 +69,9 @@ namespace V380Decoder.src
         private byte? nativeOutputType;
         private long nextAudioDiagnostic;
         private VideoStreamInfo streamInfo = new(VideoCodec.H264, 1280, 720, 12, false);
-        private readonly TaskCompletionSource videoReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource videoReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal VideoStreamInfo StreamInfo => Volatile.Read(ref streamInfo);
-        internal Task VideoReady => videoReady.Task;
+        internal Task VideoReady => Volatile.Read(ref videoReady).Task;
 
         internal void UpdateVideoInfo(byte[] payload, VideoCodec codec, int rate, bool keyframe)
         {
@@ -51,12 +85,14 @@ namespace V380Decoder.src
             int fps = rate is > 0 and <= 120 ? rate : 12;
             var next = new VideoStreamInfo(codec, frameWidth, frameheight, fps);
             if (next != previous) Volatile.Write(ref streamInfo, next);
-            videoReady.TrySetResult();
+            Volatile.Read(ref videoReady).TrySetResult();
         }
 
 
-        public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg, AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma)
+        public V380Client(string ip, int port, uint deviceId, string username, string password, SourceStream source, OutputMode mode, bool enableMjpeg, AudioOutputFormat audioFormat = AudioOutputFormat.Pcma, RtspAudioCodec rtspAudioCodec = RtspAudioCodec.Pcma, CameraQuality quality = CameraQuality.Hd)
         {
+            _ = CameraQualityOption.Name(quality);
+            requestedQuality = quality;
             this.ip = ip;
             this.port = port;
             this.deviceId = deviceId;
@@ -81,43 +117,83 @@ namespace V380Decoder.src
 
         // Every stream attempt obtains its own auth ticket. Keep retry and
         // cleanup in one loop so no failure can spin on stale credentials.
-        internal void RunConnectionLoop(RtspServer rtsp, CancellationToken ct)
+        internal void RunConnectionLoop(RtspServer rtsp, CancellationToken ct,
+            int initialMediaTimeoutMilliseconds = CameraStreamProtocol.MediaReadTimeoutMilliseconds)
         {
+            if (initialMediaTimeoutMilliseconds <= 0)
+                throw new ArgumentOutOfRangeException(nameof(initialMediaTimeoutMilliseconds));
             var backoff = new ReconnectBackoff();
+            var compatibility = new StreamLoginCompatibility();
+            CameraQuality? previousQuality = null;
             while (!ct.IsCancellationRequested)
             {
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                CameraQuality quality;
+                lock (qualityLock)
+                {
+                    qualityAttempt = attempt;
+                    quality = requestedQuality;
+                }
+
+                bool permanentFailure = false;
+                bool attemptedStream = false;
                 sessionMediaFrames = 0;
                 try
                 {
-                    int auth = GetAuthTicket(ct);
-                    if (auth == -1) break; // permanent authentication failure
+                    if (previousQuality.HasValue && previousQuality != quality)
+                        ResetQualityMedia(rtsp);
+                    previousQuality = quality;
+                    int auth = GetAuthTicket(attempt.Token);
+                    if (auth == -1) permanentFailure = true;
 
-                    if (auth == 1 && !ct.IsCancellationRequested && StreamLogin(ct))
+                    if (auth == 1 && !attempt.IsCancellationRequested)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        if (StartStream())
-                            ReceiveFrames(mode, rtsp, ct);
+                        attemptedStream = true;
+                        if (StreamLogin(attempt.Token, quality, compatibility.UseExtendedFlags))
+                        {
+                            attempt.Token.ThrowIfCancellationRequested();
+                            if (StartStream())
+                            {
+                                lock (qualityLock)
+                                    if (!attempt.IsCancellationRequested) connectedQuality = quality;
+                                ReceiveFrames(mode, rtsp, attempt.Token, initialMediaTimeoutMilliseconds);
+                            }
+                        }
                     }
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    Console.Error.WriteLine("[STREAM] Operation cancelled");
-                    break;
-                }
+                catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"[ERROR] Connection attempt failed: {ex.Message}");
                 }
                 finally
                 {
-                    // Close before waiting; control commands cannot target the lost session.
                     CloseStream();
+                    lock (qualityLock) connectedQuality = null;
                 }
 
-                if (ct.IsCancellationRequested) break;
-                int delay = backoff.NextDelayMilliseconds(sessionMediaFrames);
-                Console.Error.WriteLine($"[STREAM] Reconnecting with fresh authentication in {delay / 1000}s");
-                if (ct.WaitHandle.WaitOne(delay)) break;
+                try
+                {
+                    if (ct.IsCancellationRequested || (permanentFailure && !attempt.IsCancellationRequested)) break;
+                    compatibility.ObserveAttempt(attemptedStream, sessionMediaFrames > 0, attempt.IsCancellationRequested);
+                    int delay = backoff.NextDelayMilliseconds(sessionMediaFrames);
+                    if (!attempt.IsCancellationRequested)
+                    {
+                        Console.Error.WriteLine($"[STREAM] Reconnecting with fresh authentication in {delay / 1000}s");
+                        attempt.Token.WaitHandle.WaitOne(delay);
+                    }
+                    if (attempt.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        // An API change must close the old stream before authenticating again.
+                        ResetQualityMedia(rtsp);
+                        previousQuality = null;
+                        if (ct.WaitHandle.WaitOne(1000)) break;
+                    }
+                }
+                finally
+                {
+                    lock (qualityLock) qualityAttempt = null;
+                }
             }
         }
 
@@ -128,6 +204,7 @@ namespace V380Decoder.src
             // An unsuccessful attempt must not leave the previous ticket/session available.
             authTicket = 0;
             sessionId = 0;
+            deviceVersion = 0;
             ct.ThrowIfCancellationRequested();
             try
             {
@@ -261,11 +338,18 @@ namespace V380Decoder.src
 
         internal bool StreamLogin(CancellationToken ct)
         {
+            CameraQuality quality;
+            lock (qualityLock) quality = requestedQuality;
+            return StreamLogin(ct, quality, extendedFlags: true);
+        }
+
+        private bool StreamLogin(CancellationToken ct, CameraQuality quality, bool extendedFlags)
+        {
             CloseStream();
             bool accepted = false;
             try
             {
-                if (!TryStreamLogin(ct)) return false;
+                if (!TryStreamLogin(ct, quality, extendedFlags)) return false;
                 lock (streamSendLock)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -283,7 +367,7 @@ namespace V380Decoder.src
             }
         }
 
-        private bool TryStreamLogin(CancellationToken ct)
+        private bool TryStreamLogin(CancellationToken ct, CameraQuality quality, bool extendedFlags)
         {
             communicationVersion = 0;
             streamClient = new TcpClient
@@ -310,7 +394,6 @@ namespace V380Decoder.src
                 WriteUInt16LE(cmd301, 12, 20); //unknown2 
                 WriteUInt32LE(cmd301, 14, authTicket); //auth ticket
                 WriteUInt32LE(cmd301, 22, 4097); //audio 4096=off, 4097=on
-                WriteUInt32LE(cmd301, 26, 1);    //quality  0=SD, 1=HD
             }
             else
             {
@@ -321,11 +404,11 @@ namespace V380Decoder.src
                 WriteUInt32LE(cmd301, 62, deviceId); //device id
                 WriteUInt32LE(cmd301, 66, authTicket); // auth ticket
                 WriteUInt32LE(cmd301, 70, sessionId); // session id
-                WriteUInt32LE(cmd301, 74, 1); //quality 0=SD, 1=HD
                 cmd301[78] = 20; //unknown2 
                 WriteUInt32LE(cmd301, 79, 1); //unknown23
             }
 
+            CameraStreamProtocol.ApplyQuality(cmd301, source, quality, extendedFlags);
             ct.ThrowIfCancellationRequested();
             if (!SendData(streamStream, cmd301))
             {
@@ -426,8 +509,17 @@ namespace V380Decoder.src
             }
         }
 
-        public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct)
+        public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct) =>
+            ReceiveFrames(mode, rtsp, ct, CameraStreamProtocol.MediaReadTimeoutMilliseconds);
+
+        private void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct,
+            int initialMediaTimeoutMilliseconds)
         {
+            // A stream can keep sending control/invalid fragments without ever
+            // yielding valid media. Bound the total startup wait, not just reads.
+            using var initialMedia = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            initialMedia.CancelAfter(initialMediaTimeoutMilliseconds);
+            bool initialMediaReceived = false;
             bool needDecrypt = deviceVersion > 30;
             var videoAssembler = new FragmentAssembler("VIDEO");
             var audioAssembler = new FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, audioPayloadDecoder.Reset);
@@ -452,8 +544,16 @@ namespace V380Decoder.src
                         break;
                     }
 
+                    if (!initialMediaReceived && sessionMediaFrames > 0)
+                    {
+                        initialMediaReceived = true;
+                        initialMedia.CancelAfter(Timeout.Infinite);
+                    }
+                    var readToken = initialMediaReceived ? ct : initialMedia.Token;
+                    readToken.ThrowIfCancellationRequested();
+
                     // 12-byte fragment header
-                    if (!ReadExact(streamStream, header12, 0, 12, ct)) continue;
+                    if (!ReadExact(streamStream, header12, 0, 12, readToken)) continue;
 
                     if (header12[0] != 0x7F)
                     {
@@ -473,7 +573,7 @@ namespace V380Decoder.src
                     }
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
-                    if (!ReadExact(streamStream, payloadBuf, 0, payLen, ct)) continue;
+                    if (!ReadExact(streamStream, payloadBuf, 0, payLen, readToken)) continue;
 
                     // Count complete, valid transport fragments regardless of the
                     // output mode, including audio and unknown media types.
@@ -516,6 +616,10 @@ namespace V380Decoder.src
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 Console.Error.WriteLine("[RECV] Operation cancelled");
+            }
+            catch (OperationCanceledException) when (initialMedia.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("[RECV] No usable media before startup deadline");
             }
             catch (Exception ex)
             {

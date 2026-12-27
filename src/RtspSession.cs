@@ -180,7 +180,7 @@ namespace V380Decoder.src
                         try { sdp = server.Describe(CompatibilityVideo); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         {
-                            Console.Error.WriteLine($"[RTSP#{id}] H.264 compatibility stream unavailable: {ex.Message}");
+                            Console.Error.WriteLine($"[RTSP#{id}] Video stream unavailable: {ex.Message}");
                             Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n");
                             break;
                         }
@@ -229,6 +229,8 @@ namespace V380Decoder.src
                     }
 
                 case "PLAY":
+                    if (server.QualityVideoPending)
+                    { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     if (!audioSetup && !videoSetup)
                     { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
                     if (CompatibilityVideo && videoSetup)

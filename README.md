@@ -127,6 +127,7 @@ camera format, so logs from additional models are welcome.
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
+| `--quality` | `hd` | No | Requested camera quality: `sd` (0) or `hd` (1) |
 | `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
 | `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
 | `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
@@ -357,6 +358,41 @@ curl -X POST http://192.168.1.3:8080/api/image/bw      # Night mode (B&W with IR
 curl -X POST http://192.168.1.3:8080/api/image/auto    # Auto switch
 curl -X POST http://192.168.1.3:8080/api/image/flip    # Flip image 180°
 ```
+
+**Camera stream quality (SD / HD):**
+
+Start with `--quality sd` or `--quality hd` (default). The camera decides whether
+it supports the requested quality. Numeric aliases `0` and `1` are also accepted.
+The login flags contributed in #18 were reported working with Anyka KM01.
+Further V380 Pro captures from four physical cameras (nine LAN and thirteen
+cloud logins, SD and HD) consistently contained `01 01 01` at LAN offsets
+30–32 and cloud offsets 88–90. The decoder uses these values by default for
+both transports, independently of device identity. If the authenticated
+stream login/start fails or no usable requested media arrives within 15 seconds
+of starting, the decoder tries the previous `00 00 00` format once using a new
+connection and authentication ticket. A working legacy format is remembered
+in memory; if both fail, the extended format resumes with normal reconnect
+backoff, without alternating indefinitely. Authentication failures and
+intentional quality changes do not consume the fallback attempt.
+The captures confirm the official app's wire format, not that every camera
+accepts the new decoder build. Other cloud protocol fields are unchanged.
+
+With `--enable-api --secure`, change quality without stopping V380Decoder:
+
+```bash
+curl --digest -u admin -H 'X-V380-Quality: change' -X POST http://192.168.1.3:8080/api/quality/sd
+curl --digest -u admin -H 'X-V380-Quality: change' -X POST http://192.168.1.3:8080/api/quality/hd
+curl --digest -u admin http://192.168.1.3:8080/api/quality
+```
+
+A changed request returns HTTP 202; an identical request returns 200 without
+reconnecting. `requestedQuality` records the selection, and `connectedQuality`
+is null until a connection has started using that selection. Neither field
+guarantees the actual resolution. A quality change closes the previous media
+session, reauthenticates, and invalidates cached video data; RTSP clients need
+to reconnect. This selects the shared camera stream, not two simultaneous
+native SD/HD streams. The setting is in memory; use `--quality` for the
+desired startup value after restarting the application.
 
 **Status:**
 ```bash

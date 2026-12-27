@@ -22,12 +22,14 @@ namespace V380Decoder.src
         private byte[] cachedVps, cachedSps, cachedPps;
         private VideoCodec cachedCodec = VideoCodec.H264;
         private bool codecKnown;
+        private bool waitingForQualityVideo;
         private readonly object sdpLock = new();
         private readonly object compatibilityLock = new();
         private H264CompatibilityStream compatibility;
         private RtspServer compatibilitySdp;
         private FrameData lastKeyframe;
         private VideoStreamInfo videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
+        internal bool QualityVideoPending { get { lock (sdpLock) return waitingForQualityVideo; } }
         internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
 
         public RtspAudioCodec AudioCodec { get; }
@@ -79,10 +81,29 @@ namespace V380Decoder.src
             }
         }
 
+        internal void ResetForQualityChange()
+        {
+            lock (compatibilityLock)
+            {
+                lock (sdpLock)
+                {
+                    cachedVps = cachedSps = cachedPps = null;
+                    lastKeyframe = null;
+                    codecKnown = false;
+                    waitingForQualityVideo = true;
+                    videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
+                }
+                StopCompatibility();
+            }
+            // Existing clients must negotiate the new resolution and parameter sets.
+            foreach (var session in sessions.Values) session.Close();
+        }
+
         // Called from main receive loop for every complete video frame
         public void PushVideo(FrameData f)
         {
             CacheParameterSets(f);
+            lock (sdpLock) if (waitingForQualityVideo) return;
             foreach (var s in sessions.Values)
                 if (!s.CompatibilityVideo || f.Codec == VideoCodec.H264) s.PushVideo(f);
             lock (compatibilityLock)
@@ -92,6 +113,7 @@ namespace V380Decoder.src
         // Called from main receive loop for every complete audio frame
         public void PushAudio(FrameData f)
         {
+            lock (sdpLock) if (waitingForQualityVideo) return;
             foreach (var s in sessions.Values) s.PushAudio(f);
         }
 
@@ -130,6 +152,9 @@ namespace V380Decoder.src
                 { width = w; height = h; }
                 videoInfo = new(frame.Codec, width, height, frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
                 if (frame.IsKeyframe) lastKeyframe = frame;
+                if (frame.IsKeyframe && cachedSps != null && cachedPps != null &&
+                    (cachedCodec != VideoCodec.H265 || cachedVps != null))
+                    waitingForQualityVideo = false;
             }
         }
 
@@ -148,13 +173,24 @@ namespace V380Decoder.src
 
         internal string Describe(bool compatible)
         {
-            if (!compatible) return BuildSdp();
+            if (!compatible)
+            {
+                lock (sdpLock)
+                {
+                    if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
+                    return BuildSdp();
+                }
+            }
             H264CompatibilityStream encoder;
             RtspServer description;
             lock (compatibilityLock)
             {
                 VideoStreamInfo info;
-                lock (sdpLock) info = videoInfo;
+                lock (sdpLock)
+                {
+                    if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
+                    info = videoInfo;
+                }
                 if (!info.Known) throw new IOException("Camera video is not ready");
                 if (info.Codec == VideoCodec.H264) return BuildSdp();
                 if (compatibility == null || compatibility.Completion.IsCompleted)

@@ -26,11 +26,13 @@ if (args.Length > 0)
     string ip = ArgParser.GetArg(args, "--ip", "");
     string source = ArgParser.GetArg(args, "--source", "lan");
     string output = ArgParser.GetArg(args, "--output", "rtsp");
+    CameraQuality quality;
     AudioOutputFormat audioFormat;
     RtspAudioCodec rtspAudioCodec;
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
     try
     {
+        quality = CameraQualityOption.Parse(ArgParser.GetArg(args, "--quality", "hd"));
         audioFormat = AudioOutput.Parse(ArgParser.GetArg(args, "--audio-format", "pcma"));
         rtspAudioCodec = output is "audio" or "video" ? RtspAudioCodec.Pcma : RtspAudio.FromOutputFormat(audioFormat);
         RtspAudio.ValidateOnvif(rtspAudioCodec, enableOnvif && output != "audio" && output != "video");
@@ -118,7 +120,8 @@ if (args.Length > 0)
         outputMode,
         enableMjpeg,
         audioFormat,
-        rtspAudioCodec
+        rtspAudioCodec,
+        quality
     );
 
     RtspServer rtsp = null;
@@ -227,6 +230,8 @@ OUTPUT OPTIONS:
                          video - Raw H.264 video to stdout (pipe to ffplay)
                          audio - Raw G.711 audio to stdout (pipe to ffplay)
                          rtsp  - RTSP stream server (default)
+
+  --quality <sd|hd>     Requested camera quality: sd (0), hd (1, default).
 
   --audio-format <type>  Audio format: pcma (default), pcmu, pcm (16-bit PCM),
                          or native (raw decrypted audio; --output audio only).

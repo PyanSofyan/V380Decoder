@@ -18,6 +18,22 @@ namespace V380Decoder.src
         internal static bool RequiresFlowControl(ushort deviceVersion, ushort communicationVersion) =>
             deviceVersion == 31 && communicationVersion == 20;
 
+        internal static void ApplyQuality(byte[] command, SourceStream source, CameraQuality quality,
+            bool extendedFlags = true)
+        {
+            _ = CameraQualityOption.Name(quality);
+            int qualityOffset = source == SourceStream.Lan ? 26 : 74;
+            int flagsOffset = source == SourceStream.Lan ? 30 : 88;
+            BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(qualityOffset), (uint)quality);
+
+            // #18: confirmed in nine LAN and thirteen cloud cmd301 captures from
+            // V380 Pro across several firmware generations, in both SD and HD.
+            // These are protocol-specific offsets, NOT interchangeable fields.
+            // Deliberately leave every other byte unchanged.
+            byte value = extendedFlags ? (byte)1 : (byte)0;
+            command[flagsOffset] = command[flagsOffset + 1] = command[flagsOffset + 2] = value;
+        }
+
         internal static bool Start(Func<byte[], bool> send, bool flowControl)
         {
             var start = new byte[256];

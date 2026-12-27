@@ -80,6 +80,9 @@ public class SnapshotColorTests
         byte[] jpeg = await snapshots.GetSnapshotAsync();
         Assert.NotNull(jpeg);
         Assert.True(SnapshotManager.IsJpeg(jpeg));
+        snapshots.ResetStream();
+        Assert.Null(snapshots.GetSnapshot());
+        Assert.Null(await snapshots.GetSnapshotAsync());
         byte[] bgr = Enumerable.Range(0, 64 * 64).SelectMany(_ => new byte[] { 0, 0, 255 }).ToArray();
         byte[] h264 = await Convert(installation, bgr, "-f", "rawvideo", "-pixel_format", "bgr24",
             "-video_size", "64x64", "-i", "pipe:0", "-frames:v", "1", "-c:v", "libx264",

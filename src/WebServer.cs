@@ -149,6 +149,20 @@ namespace V380Decoder.src
 
                 api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg && client.snapshotManager.IsAvailable), "text/html"));
 
+                api.MapGet("/api/quality", () => Results.Ok(client.GetQualityState()));
+                api.MapPost("/api/quality/{quality}", (string quality, HttpContext ctx) =>
+                {
+                    if (!secure) return Results.Problem("Changing quality requires --secure", statusCode: 403);
+                    // A non-simple header prevents cross-site browser forms from switching the live stream.
+                    if (ctx.Request.Headers["X-V380-Quality"] != "change")
+                        return Results.Problem("X-V380-Quality: change is required", statusCode: 400);
+                    CameraQuality parsed;
+                    try { parsed = CameraQualityOption.Parse(quality); }
+                    catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: 400); }
+                    bool changed = client.RequestQuality(parsed);
+                    return Results.Json(client.GetQualityState(), statusCode: changed ? 202 : 200);
+                });
+
                 api.MapPost("/api/ptz/right", () => { client.PtzRight(); LogUtils.debug("[API] PTZ Right"); return Results.Ok(new StatusResponse { status = "ok", timestamp = DateTime.UtcNow }); });
                 api.MapPost("/api/ptz/left", () => { client.PtzLeft(); LogUtils.debug("[API] PTZ Left"); return Results.Ok(new StatusResponse { status = "ok", timestamp = DateTime.UtcNow }); });
                 api.MapPost("/api/ptz/up", () => { client.PtzUp(); LogUtils.debug("[API] PTZ Up"); return Results.Ok(new StatusResponse { status = "ok", timestamp = DateTime.UtcNow }); });
