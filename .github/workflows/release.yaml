@@ -4,16 +4,30 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yaml'
+      - '.github/workflows/ffmpeg-build.yml'
+      - 'scripts/**'
+      - 'V380Decoder.csproj'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version (e.g., v1.0.0)'
+        description: 'Version (e.g., v1.0.4)'
         required: true
-        default: 'v1.0.0'
+
+permissions:
+  contents: read
 
 jobs:
+  ffmpeg:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ffmpeg-build.yml
+
   build:
     name: Build ${{ matrix.rid }}
+    needs: ffmpeg
     runs-on: ${{ matrix.os }}
     
     strategy:
@@ -50,12 +64,12 @@ jobs:
           dotnet-version: '10.0.x'
           
       - name: Restore
-        run: dotnet restore
+        run: dotnet restore V380Decoder.csproj
         
       - name: Publish (with trim)
         if: matrix.use_trim == true
         run: |
-          dotnet publish -c Release \
+          dotnet publish V380Decoder.csproj -c Release \
             -r ${{ matrix.rid }} \
             --self-contained true \
             -p:PublishSingleFile=true \
@@ -69,7 +83,7 @@ jobs:
       - name: Publish (without trim - win-x86 only)
         if: matrix.use_trim == false
         run: |
-          dotnet publish -c Release \
+          dotnet publish V380Decoder.csproj -c Release \
             -r ${{ matrix.rid }} \
             --self-contained true \
             -p:PublishSingleFile=true \
@@ -79,6 +93,24 @@ jobs:
             -o ./output/${{ matrix.rid }}
         shell: bash
         
+      - name: Download bundled FFmpeg
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.rid }}
+          path: ./ffmpeg-bundle
+
+      - name: Include FFmpeg and license notices
+        shell: bash
+        run: |
+          if [[ -f ./ffmpeg-bundle/ffmpeg-sources.tar.gz ]]; then
+            mv ./ffmpeg-bundle/ffmpeg-sources.tar.gz ./ffmpeg-sources.tar.gz
+            sha256sum ffmpeg-sources.tar.gz > ffmpeg-sources.tar.gz.sha256
+          fi
+          cp ./ffmpeg-bundle/* ./output/${{ matrix.rid }}/
+          if [[ "${{ matrix.rid }}" == linux-* ]]; then
+            chmod +x ./output/${{ matrix.rid }}/ffmpeg
+          fi
+
       - name: Package Linux
         if: startsWith(matrix.rid, 'linux-')
         run: |
@@ -98,6 +130,14 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 V380Decoder-${{ matrix.rid }}.zip).Hash
           "$hash  V380Decoder-${{ matrix.rid }}.zip" | Out-File -Encoding ASCII V380Decoder-${{ matrix.rid }}.zip.sha256
           
+      - name: Verify Linux release archive
+        if: startsWith(matrix.rid, 'linux-')
+        run: python3 scripts/verify-release-package.py ${{ matrix.rid }} V380Decoder-${{ matrix.rid }}.tar.gz
+
+      - name: Verify Windows release archive
+        if: startsWith(matrix.rid, 'win-')
+        run: python scripts/verify-release-package.py ${{ matrix.rid }} V380Decoder-${{ matrix.rid }}.zip
+
       - name: Upload Linux
         if: startsWith(matrix.rid, 'linux-')
         uses: actions/upload-artifact@v4
@@ -106,7 +146,18 @@ jobs:
           path: |
             V380Decoder-${{ matrix.rid }}.tar.gz
             V380Decoder-${{ matrix.rid }}.tar.gz.sha256
-          
+          if-no-files-found: error
+
+      - name: Upload FFmpeg corresponding source
+        if: matrix.rid == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-sources
+          path: |
+            ffmpeg-sources.tar.gz
+            ffmpeg-sources.tar.gz.sha256
+          if-no-files-found: error
+
       - name: Upload Windows
         if: startsWith(matrix.rid, 'win-')
         uses: actions/upload-artifact@v4
@@ -115,11 +166,15 @@ jobs:
           path: |
             V380Decoder-${{ matrix.rid }}.zip
             V380Decoder-${{ matrix.rid }}.zip.sha256
+          if-no-files-found: error
 
   release:
     name: Create Release
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     
     steps:
       - name: Checkout
@@ -129,16 +184,24 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: ./artifacts
+          pattern: "{linux-*,win-*,ffmpeg-sources}"
           
       - name: Get version
         id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          if [ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]; then
+            tag="$REQUESTED_VERSION"
           else
-            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+            tag="${GITHUB_REF#refs/tags/}"
           fi
-        
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "Invalid release version: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Generate release notes
         run: |
           cat > release_notes.md << 'EOF'
@@ -169,16 +232,20 @@ jobs:
           - Web UI: `http://192.168.1.3:8080`
           - ONVIF: `http://192.168.1.3:8080/onvif/device_service`
           - Snapshot: `http://192.168.1.3:8080/snapshot`
+
+          FFmpeg is included in each platform archive. Its corresponding source
+          and build script are provided in the ffmpeg-sources.tar.gz release asset.
         
           EOF
         
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           body_path: release_notes.md
           draft: false
+          fail_on_unmatched_files: true
           prerelease: false
           files: |
             ./artifacts/linux-x64/*
@@ -186,5 +253,6 @@ jobs:
             ./artifacts/linux-arm/*
             ./artifacts/win-x64/*
             ./artifacts/win-x86/*
+            ./artifacts/ffmpeg-sources/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

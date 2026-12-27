@@ -26,14 +26,42 @@ if (args.Length > 0)
     string ip = ArgParser.GetArg(args, "--ip", "");
     string source = ArgParser.GetArg(args, "--source", "lan");
     string output = ArgParser.GetArg(args, "--output", "rtsp");
+    CameraQuality quality;
+    AudioOutputFormat audioFormat;
+    RtspAudioCodec rtspAudioCodec;
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
+    try
+    {
+        quality = CameraQualityOption.Parse(ArgParser.GetArg(args, "--quality", "hd"));
+        audioFormat = AudioOutput.Parse(ArgParser.GetArg(args, "--audio-format", "pcma"));
+        rtspAudioCodec = output is "audio" or "video" ? RtspAudioCodec.Pcma : RtspAudio.FromOutputFormat(audioFormat);
+        RtspAudio.ValidateOnvif(rtspAudioCodec, enableOnvif && output != "audio" && output != "video");
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 1;
+        return;
+    }
     bool enableApi = ArgParser.GetArg(args, "--enable-api", false);
     bool enableMjpeg = ArgParser.GetArg(args, "--enable-mjpeg", false);
     int rtspPort = ArgParser.GetArg(args, "--rtsp-port", 8554);
-    int quality = ArgParser.GetArg(args, "--quality", 1);
     int httpPort = ArgParser.GetArg(args, "--http-port", 8080);
     bool secure = ArgParser.GetArg(args, "--secure", false);
     bool debug = ArgParser.GetArg(args, "--debug", false);
+    string onvifUrl, advertisedRtspUrl;
+    try
+    {
+        FFmpegResolver.Configure(ArgParser.GetArg(args, "--ffmpeg-path", Environment.GetEnvironmentVariable("V380_FFMPEG_PATH") ?? ""));
+        onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
+        advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        Environment.ExitCode = 1;
+        return;
+    }
 
     if (source.Equals("lan", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(ip))
     {
@@ -91,6 +119,8 @@ if (args.Length > 0)
         sourceStream,
         outputMode,
         enableMjpeg,
+        audioFormat,
+        rtspAudioCodec,
         quality
     );
 
@@ -102,7 +132,8 @@ if (args.Length > 0)
             rtspPort,
             secure,
             username,
-            password);
+            password,
+            rtspAudioCodec);
         rtsp.Start();
 
         webServer = new(
@@ -114,14 +145,16 @@ if (args.Length > 0)
             enableMjpeg,
             secure,
             username,
-            password);
+            password,
+            onvifUrl,
+            advertisedRtspUrl);
         webServer.Start();
     }
 
     OnvifDiscovery onvifDiscovery = null;
-    if (enableOnvif)
+    if (enableOnvif && outputMode == OutputMode.Rtsp)
     {
-        onvifDiscovery = new(httpPort);
+        onvifDiscovery = new(httpPort, client.GetDeviceId(), onvifUrl);
         onvifDiscovery.Start();
     }
 
@@ -198,6 +231,12 @@ OUTPUT OPTIONS:
                          audio - Raw G.711 audio to stdout (pipe to ffplay)
                          rtsp  - RTSP stream server (default)
 
+  --quality <sd|hd>     Requested camera quality: sd (0), hd (1, default).
+
+  --audio-format <type>  Audio format: pcma (default), pcmu, pcm (16-bit PCM),
+                         or native (raw decrypted audio; --output audio only).
+                         PCM RTSP uses L16 and requires ONVIF disabled.
+
   --rtsp-port <number>   RTSP server port when output=rtsp (default: 8554)
                          Example: --rtsp-port 8554
 
@@ -212,7 +251,11 @@ SERVER OPTIONS:
                          Works only with --output rtsp
                          Tested with Onvif Device Manager (ODM)
 
+  --onvif-url <url>      Public HTTP base URL advertised by ONVIF, e.g. http://192.168.1.3:8080
+  --rtsp-url <url>       Public RTSP URI when published ports differ, e.g. rtsp://192.168.1.3:8554/live
+
   --enable-mjpeg         Enable MJPEG stream for access through browser.
+  --ffmpeg-path <path>   Override bundled or system FFmpeg executable.
 
   --secure               Enable authentication for ONVIF, RTSP, and API.
                          Uses the same username and password as the V380 camera.                       

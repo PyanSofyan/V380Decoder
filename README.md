@@ -9,10 +9,99 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 - ✅ Web UI and REST API for camera control
 - ✅ Snapshot API
 - ✅ Cloud relay streaming support
+- ✅ H.265/HEVC streams (`0x28` keyframes and `0x29` inter frames)
+- ✅ Automatic media decryption layout detection for protocol versions 20/21
+
+## Media streaming compatibility
+
+The decoder includes an
+encrypted HEVC/cloud-stream decoder, automatic 16/20-byte header detection,
+and protocol 20/21 decryption selection. H.265 RTP payload type 97 matches
+its SDP description; legacy H.264 uses payload type 96.
+
+RTSP uses increasing video/audio clocks even when camera timestamps repeat
+or go backwards. Video uses the frame header rate when valid, otherwise
+12 fps. MJPEG decoding uses an ordered, bounded background queue so FFmpeg
+backpressure cannot block camera reception; after overflow it resumes at
+a keyframe.
+
+Run the decryption, SDP, RTP transport, and snapshot, FFmpeg and color regression tests:
+
+```bash
+dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
+```
+
+## Camera reconnection
+
+Some cameras return a short stream-login (401) reply instead of all 412
+bytes (see #14). After at least eight bytes have arrived, the decoder
+allows a 300 ms idle interval for additional TCP fragments, within a
+five-second overall deadline. Full replies return immediately; fixed
+authentication replies still require all 256 bytes. Negative stream-login
+results are rejected, and the response length is logged without exposing
+credentials or tickets. A failed or cancelled login closes the socket;
+start and control commands are permitted only after successful login
+and stream start, respectively.
+
+When a media connection fails, the decoder closes the old session and
+obtains a fresh authentication ticket. Unproductive attempts retry after
+2, 4, 8, 16 and up to 30 seconds; after 100 valid frames for the requested
+output mode the next retry waits one second. Connection, reply, media read
+and backoff waits observe cancellation. Reauthentication uses the same
+relay in cloud mode; changing a failing relay is a separate concern (#22).
+
+For device version 31 with media protocol 20, the decoder also sends the
+required stream request and periodic flow-control acknowledgements (#24).
+Other versions retain their existing wire sequence. Camera compatibility
+still depends on the firmware; additional physical-camera testing is welcome.
+
+## Audio compatibility
+
+Legacy `0x1A` G.711 A-law (PCMA) audio is preserved. For `0x16` audio,
+the decoder accepts complete 256-byte mono IMA/DVI ADPCM blocks at 8 kHz,
+detects the 16/18/20-byte transport header before decryption, and converts
+each block to 505 samples for RTSP. FFmpeg is not needed for audio.
+
+The decoder requires two distinct, consecutive, unambiguous frames with the
+same layout; duplicate identities do not confirm a format. Invalid blocks,
+ambiguous plaintext/ciphertext, fragment discontinuities and reconnects
+reset detection. Unsupported data is muted, with a rate-limited diagnostic.
+Audio frames are limited to 256 KiB of media plus the transport header.
+Video-only output skips audio processing. RTSP sends audio only when its
+track has been set up by the client.
+
+Select the encoding once with `--audio-format pcma|pcmu|pcm|native`.
+The active output mode determines its representation; all normalized formats
+are 8 kHz mono.
+
+| Format | `--output audio` (raw stdout) | `--output rtsp` (SDP/RTP) |
+|---|---|---|
+| `pcma` (default) | G.711 A-law | PCMA, PT 8, 64 kbit/s |
+| `pcmu` | G.711 μ-law | PCMU, PT 0, 64 kbit/s |
+| `pcm` | Signed 16-bit little-endian PCM | L16 (signed 16-bit big-endian), PT 98, 128 kbit/s |
+| `native` | Decrypted PCMA for 0x1A or validated raw 256-byte IMA blocks for 0x16 | Not supported |
+
+For example, pipe PCM to `ffplay -f s16le -ar 8000 -ac 1 -i pipe:0`.
+Native output has no container header or codec signaling; inspect the
+startup audio diagnostic and use a decoder appropriate to the format.
+If the camera changes codec, native output refuses to mix codecs in
+the same stdout stream. The default PCMA normalizes both codecs; callers
+that previously consumed raw 0x16 data can explicitly select native.
+ONVIF Media1 announces PCMA and PCMU as G711; SDP distinguishes them.
+PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
+with PCM RTSP is rejected. Legacy PCMA audio passes through in PCMA mode
+and is converted for PCMU or PCM. Native IMA WAV blocks are not RTP DVI4 packets.
+
+RTP timestamps advance by the number of transmitted samples, not unreliable
+camera timestamps. Dropped audio is not reconstructed; synchronization
+after loss or reconnection still requires validation on physical equipment.
+
 
 ## Tested Cameras
 
-**Note:** I've only tested with 2 V380 cameras running device version 31 with H264 stream.
+H.264 device-version-31 cameras and encrypted H.265 device-version-32
+cloud streams are supported. V380 is a protocol family rather than one fixed
+camera format, so logs from additional models are welcome.
 
 **Camera 1:**
 - Software: `AppEV2W_VA3_V2.5.9.5_20231211`
@@ -25,7 +114,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 ## Requirements
 
 - .NET 10 SDK (for building from source)
-- FFmpeg (optional, for snapshot or piping video/audio output)
+- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; optional for native RTSP-only use)
 
 ## Command Line Arguments
 
@@ -38,9 +127,14 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 | `--port` | `8800` | No | Camera port |
 | `--source` | `lan` | No | Connection source: `lan` or `cloud` |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
+| `--quality` | `hd` | No | Requested camera quality: `sd` (0) or `hd` (1) |
+| `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
+| `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
+| `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
-| `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
+| `--enable-mjpeg` | `false` | No | Enable MJPEG stream |
+| `--ffmpeg-path` | bundled/system | No | Explicit FFmpeg executable path (also `V380_FFMPEG_PATH`) |
 | `--rtsp-port` | `8554` | No | RTSP server port |
 | `--http-port` | `8080` | No | Web server port (for ONVIF/API) |
 | `--secure` | `false` | No | Enable authentication for ONVIF, RTSP and API. Uses the same username and password as the V380 camera |
@@ -58,7 +152,11 @@ Download Latest [Release](https://github.com/PyanSofyan/V380decoder/releases/lat
 ```
 ### Video Output (pipe to FFplay)
 ```bash
+# H.264 camera
 ./V380Decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --output video | ffplay -f h264 -i pipe:0
+
+# H.265 camera
+./V380Decoder --id 12345678 --username admin --password password --source cloud --output video | ffplay -f hevc -i pipe:0
 ```
 
 ### Audio Output (pipe to FFplay)
@@ -91,9 +189,97 @@ Streaming via relay server (relay IP automatically detected):
 ./V380Decoder --id 12345678 --username admin --password password --source cloud
 ```
 
+For newer encrypted cameras, startup logs should report the detected codec and
+decryption layout, for example:
+
+```text
+[VIDEO] codec=H265 decrypt=FullBlocks header=16
+[RTSP] video codec=H265
+```
+
+If the media protocol version is absent from a relay response, the decoder
+validates Annex-B NAL units and automatically chooses between the version-20
+selective `64/80` AES layout and version-21 full-block AES.
+
 ## ONVIF Support
 
 Tested with [Onvif Device Manager](https://sourceforge.net/projects/onvifdm/) (ODM), [Onvif Integration](https://www.home-assistant.io/integrations/onvif/) Home Assistant and [Shinobi](https://shinobi.video/)
+
+The bridge provides read-only media profiles, HTTP Digest and
+WS-Security UsernameToken authentication when `--secure` is enabled. RTSP
+accepts Digest or Basic authentication and supports UDP unicast, TCP
+interleaving, and `GET_PARAMETER` keepalives. Unsupported operations return SOAP faults.
+
+H.264 cameras are exposed through Media1 and Media2 without transcoding.
+For H.265 cameras, Media2 (`/onvif/media2_service`) and RTSP `/live` preserve
+the native HEVC stream. Media1 clients (including older NVRs and ONVIF tools)
+instead receive `Profile_H264` and RTSP `/live/h264`: a real Baseline H.264
+stream encoded by FFmpeg, with the selected PCMA or PCMU audio format. Its resolution fits within
+1920x1080 while preserving aspect ratio and even dimensions; the original
+HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
+`RTSP` (TCP) stream requests.
+
+Both ONVIF media services advertise two fixed profiles for NVRs that require a
+main and sub-stream slot (including Dahua DMSS and the NVR web interface):
+
+| Service / camera codec | Main profile and URI | Sub profile and URI |
+| --- | --- | --- |
+| Media1 or Media2 / H.264 | `Profile_1` — `/live` | `Profile_2` — `/sub` |
+| Media2 / H.265 | `Profile_1` — `/live` | `Profile_2` — `/sub` |
+| Media1 / H.265 | `Profile_H264` — `/live/h264` | `Profile_H264_2` — `/live/h264/sub` |
+
+Both profiles share the video source, audio and PTZ configuration. They
+have distinct video encoder configuration tokens and RTSP URLs, but carry
+the same video resolution, codec and audio. The sub profile is **not** a
+lower-bitrate SD stream and does not create another camera connection or
+compatibility encoder. Additional simultaneous viewers still consume
+network bandwidth. With an advertised RTSP URL ending in `/live`, the sub
+URL replaces that suffix with `/sub`; other custom paths append `/sub`.
+For Media1 HEVC compatibility the sub URL appends `/h264/sub` to the main
+native URL. If using a proxy, route the additional paths as well.
+
+The compatibility encoder starts on RTSP DESCRIBE, is shared by all H.264
+viewers of the same camera, and stops when the last viewer disconnects.
+It uses additional CPU while active. FFmpeg with `libx264` is required
+(included in the Docker image). If it cannot start, RTSP returns `503` and
+logs the encoder error instead of mislabeling HEVC as H.264. Video codec,
+resolution, and frame rate for the native stream are taken from the
+received video, including HEVC SPS dimensions.
+
+`GetNode` returns the same PTZ node as `GetNodes`. NVR
+`SetSystemDateAndTime` requests update only the bridge's in-memory ONVIF
+clock and time-zone metadata; they never change the host or camera clock.
+Manual time advances from the requested UTC time, and NTP mode follows
+the host UTC clock. These settings reset when the bridge restarts.
+
+For Dahua or another NVR, enable `--enable-onvif` and add the **decoder
+server's IP and HTTP port** as an ONVIF device. Use the camera credentials
+configured for the bridge when `--secure` is enabled. Each camera container
+needs its own HTTP and RTSP ports; discovery identities are stable and
+unique per camera ID. Remove the old failed NVR entry before re-adding so
+it can refresh cached service and profile data.
+
+Docker host networking is recommended for multicast discovery and UDP RTP.
+With published ports or a reverse proxy, advertise externally reachable
+URLs explicitly (adjust these example addresses and ports):
+
+```text
+--onvif-url http://192.168.1.3:8081
+--rtsp-url rtsp://192.168.1.3:8555/live
+```
+
+For Docker bridge networking, use RTSP over TCP on the recorder; the bridge's
+UDP RTP ports are allocated dynamically. Advertised URL overrides do not
+publish ports or enable multicast forwarding.
+
+ONVIF errors are logged with HTTP status without request credentials or SOAP contents.
+SOAP requests are limited to 1 MiB. Duplicate HTTP Digest credentials and
+WS-Security password-digest nonces are rejected within their validity windows.
+Legacy clients may use MD5, SHA-1 or plaintext authentication; `--secure`
+enables authentication, not transport encryption. Keep the bridge on a trusted
+network or use appropriately secured network access. An initial Digest `401` challenge is
+normal when followed by a successful authenticated request. NVR-specific
+behavior still requires validation on the actual recorder.
 
 **Enable ONVIF:**
 ```bash
@@ -152,7 +338,6 @@ curl -X POST http://192.168.1.3:8080/api/light/on
 curl -X POST http://192.168.1.3:8080/api/light/off
 curl -X POST http://192.168.1.3:8080/api/light/auto
 ```
-
 **Siren:**
 ```bash
 curl -X POST "http://192.168.1.3:8080/api/siren/on?seconds=10"   # sound for 10 s (default 5, max 300)
@@ -165,6 +350,7 @@ Both endpoints return HTTP 503 when the command could not be sent (no active str
 > Tested only on firmware (device version) 32, model `HsXMQQFC`, over the cloud relay. LAN mode and
 > device-version 31 cameras are not verified; opcode `0xb9` may not exist on other models.
 
+
 **Image Mode:**
 ```bash
 curl -X POST http://192.168.1.3:8080/api/image/color   # Day mode (color)
@@ -172,6 +358,31 @@ curl -X POST http://192.168.1.3:8080/api/image/bw      # Night mode (B&W with IR
 curl -X POST http://192.168.1.3:8080/api/image/auto    # Auto switch
 curl -X POST http://192.168.1.3:8080/api/image/flip    # Flip image 180°
 ```
+
+**Camera stream quality (SD / HD):**
+
+Start with `--quality sd` or `--quality hd` (default). The camera decides whether
+it supports the requested quality. Numeric aliases `0` and `1` are also accepted.
+The LAN login flags contributed in #18 were reported working with Anyka KM01;
+they are limited to the reported authentication identity (version 31, device
+type 1, vendor ID 1). Cloud quality selection is not hardware-verified.
+
+With `--enable-api --secure`, change quality without stopping V380Decoder:
+
+```bash
+curl --digest -u admin -H 'X-V380-Quality: change' -X POST http://192.168.1.3:8080/api/quality/sd
+curl --digest -u admin -H 'X-V380-Quality: change' -X POST http://192.168.1.3:8080/api/quality/hd
+curl --digest -u admin http://192.168.1.3:8080/api/quality
+```
+
+A changed request returns HTTP 202; an identical request returns 200 without
+reconnecting. `requestedQuality` records the selection, and `connectedQuality`
+is null until a connection has started using that selection. Neither field
+guarantees the actual resolution. A quality change closes the previous media
+session, reauthenticates, and invalidates cached video data; RTSP clients need
+to reconnect. This selects the shared camera stream, not two simultaneous
+native SD/HD streams. The setting is in memory; use `--quality` for the
+desired startup value after restarting the application.
 
 **Status:**
 ```bash
@@ -255,8 +466,51 @@ docker build -t v380decoder .
 docker run -d --restart unless-stopped --network host v380decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-onvif --enable-api
 ```
 
+The Docker image includes FFmpeg, so H.264/H.265 snapshots and MJPEG work without an
+additional package installation.
+
 ## Acknowledgements
 
 - [prsyahmi/v380](https://github.com/prsyahmi/v380) - Original V380 reverse engineering work
 - [Cyberlink Security](https://cyberlinksecurity.ie/vulnerabilities-to-exploit-a-chinese-ip-camera/) - V380 vulnerability research
 - Tools used: [Wireshark](https://www.wireshark.org/), [PacketSender](https://packetsender.com/), [JADX](https://github.com/skylot/jadx), [Ghidra](https://github.com/NationalSecurityAgency/ghidra), [Frida](https://github.com/frida/frida)
+
+### FFmpeg distribution and RTSP-only installations
+
+Release archives ship an architecture-matched FFmpeg executable alongside
+V380Decoder. No separate installation is needed for those archives. When
+building from source, supply a system FFmpeg with H.264/HEVC decoders, MJPEG
+encoder and (for legacy HEVC viewers) libx264, or use the bundled build script.
+The resolver checks an explicit `--ffmpeg-path` / `V380_FFMPEG_PATH` first,
+then the application directory, then absolute directories in PATH. An invalid
+explicit override fails startup rather than silently selecting another binary.
+
+Without FFmpeg, native H.264/H.265 RTSP and audio remain available. Snapshot
+and MJPEG routes return HTTP 503 rather than silently waiting, and ONVIF
+reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
+HEVC-to-H.264 compatibility requires FFmpeg with libx264.
+
+ImageSharp and H264Sharp are no longer required, even when building from source.
+The prior H.264-only JPEG fallback is intentionally removed; source-only users
+who need snapshots/MJPEG should install FFmpeg or use a packaged release.
+
+The release workflow builds pinned FFmpeg and x264 source for each supported
+architecture, and tests decoding, encoding and JPEG output. FFmpeg is
+GPL-2.0-or-later when built with libx264. License notices and the executable
+checksum are included with the binary; the corresponding source and build
+script are distributed as `ffmpeg-sources.tar.gz` (with a SHA-256 checksum)
+in the same release. The source archive includes offline rebuild instructions
+and the exact build script; each platform archive includes third-party notices
+and compiler/build information. FFmpeg runs as a separate process, rather
+than being linked into V380Decoder.
+
+Linux builds use the system glibc (built on Ubuntu 22.04) and do not bundle
+the C library. Alpine/musl-only systems need a compatible system FFmpeg.
+Docker builds from the Dockerfile install the distro FFmpeg package; anyone
+redistributing a prebuilt Docker image must also account for the licenses
+and corresponding sources of the packages in that image.
+
+The PR workflow uses the same packaging steps as release builds, verifies both
+the archive and executable checksums, and smoke-tests the executable from the
+final archive on native x64 Linux and Windows runners. It never publishes a
+release for a pull request.

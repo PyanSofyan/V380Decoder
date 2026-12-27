@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    branches: [main, "agent/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - run: dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
+      - name: Verify that vulnerable libraries are not in the dependency graph
+        run: |
+          dotnet list V380Decoder.csproj package --include-transitive --format json > packages.json
+          python3 - <<'PYTHON'
+          import json
+          data = json.load(open("packages.json"))
+          names = {p["id"].lower() for project in data["projects"]
+                   for framework in project["frameworks"]
+                   for key in ("topLevelPackages", "transitivePackages")
+                   for p in framework.get(key, [])}
+          assert not ({"sixlabors.imagesharp", "h264sharp"} & names), names
+          PYTHON
