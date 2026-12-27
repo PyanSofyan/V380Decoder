@@ -19,16 +19,19 @@ namespace V380Decoder.src
             deviceVersion == 31 && communicationVersion == 20;
 
         internal static void ApplyQuality(byte[] command, SourceStream source, CameraQuality quality,
-            ushort deviceVersion, byte deviceType, uint vendorId)
+            bool extendedFlags = true)
         {
             _ = CameraQualityOption.Name(quality);
-            int offset = source == SourceStream.Lan ? 26 : 74;
-            BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(offset), (uint)quality);
+            int qualityOffset = source == SourceStream.Lan ? 26 : 74;
+            int flagsOffset = source == SourceStream.Lan ? 30 : 88;
+            BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(qualityOffset), (uint)quality);
 
-            // LAN login flags reported working on Anyka KM01 in #18.
-            // Keep existing defaults for all other identity combinations and cloud.
-            if (source == SourceStream.Lan && deviceVersion == 31 && deviceType == 1 && vendorId == 1)
-                command[30] = command[31] = command[32] = 1;
+            // #18: confirmed in nine LAN and thirteen cloud cmd301 captures from
+            // V380 Pro across several firmware generations, in both SD and HD.
+            // These are protocol-specific offsets, NOT interchangeable fields.
+            // Deliberately leave every other byte unchanged.
+            byte value = extendedFlags ? (byte)1 : (byte)0;
+            command[flagsOffset] = command[flagsOffset + 1] = command[flagsOffset + 2] = value;
         }
 
         internal static bool Start(Func<byte[], bool> send, bool flowControl)

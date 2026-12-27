@@ -27,24 +27,73 @@ public class CameraQualityTests
     public void InvalidQualityIsRejected(string value) =>
         Assert.Throws<ArgumentException>(() => CameraQualityOption.Parse(value));
 
+    // Sanitized wire-field fixtures: 9 LAN / 13 WAN cmd301 observations
+    // from the official app. No device ID, password, ticket or media is retained.
     [Theory]
-    [InlineData(SourceStream.Lan, 31, 1, 1, true)]
-    [InlineData(SourceStream.Lan, 31, 1, 2, false)]
-    [InlineData(SourceStream.Lan, 31, 2, 1, false)]
-    [InlineData(SourceStream.Lan, 32, 1, 1, false)]
-    [InlineData(SourceStream.Cloud, 31, 1, 1, false)]
-    public void QualityAltersOnlyExpectedWireFields(SourceStream source, int version, int type, int vendor, bool flags)
+    [InlineData(SourceStream.Lan, CameraQuality.Sd, 26, 30)]
+    [InlineData(SourceStream.Lan, CameraQuality.Hd, 26, 30)]
+    [InlineData(SourceStream.Cloud, CameraQuality.Sd, 74, 88)]
+    [InlineData(SourceStream.Cloud, CameraQuality.Hd, 74, 88)]
+    public void QualityAltersOnlyExpectedWireFields(SourceStream source, CameraQuality quality,
+        int qualityOffset, int flagsOffset)
     {
-        foreach (CameraQuality quality in Enum.GetValues<CameraQuality>())
+        byte[] packet = new byte[256];
+        Array.Fill(packet, (byte)0xab);
+        byte[] expected = (byte[])packet.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(qualityOffset), (uint)quality);
+        expected[flagsOffset] = expected[flagsOffset + 1] = expected[flagsOffset + 2] = 1;
+
+        CameraStreamProtocol.ApplyQuality(packet, source, quality);
+        Assert.Equal(expected, packet);
+
+        expected[flagsOffset] = expected[flagsOffset + 1] = expected[flagsOffset + 2] = 0;
+        CameraStreamProtocol.ApplyQuality(packet, source, quality, extendedFlags: false);
+        Assert.Equal(expected, packet);
+    }
+
+    [Fact]
+    public void LegacyFallbackIsBoundedAndRearmedOnlyAfterExtendedMedia()
+    {
+        var compatibility = new StreamLoginCompatibility();
+        Assert.True(compatibility.UseExtendedFlags);
+        compatibility.ObserveAttempt(true, false, false);
+        Assert.False(compatibility.UseExtendedFlags);
+        compatibility.ObserveAttempt(true, false, false);
+        Assert.True(compatibility.UseExtendedFlags);
+        for (int i = 0; i < 10; i++)
         {
-            byte[] packet = new byte[256];
-            Array.Fill(packet, (byte)0xab);
-            byte[] expected = (byte[])packet.Clone();
-            BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(source == SourceStream.Lan ? 26 : 74), (uint)quality);
-            if (flags) expected[30] = expected[31] = expected[32] = 1;
-            CameraStreamProtocol.ApplyQuality(packet, source, quality, (ushort)version, (byte)type, (uint)vendor);
-            Assert.Equal(expected, packet);
+            compatibility.ObserveAttempt(true, false, false);
+            Assert.True(compatibility.UseExtendedFlags);
         }
+        compatibility.ObserveAttempt(true, true, false);
+        compatibility.ObserveAttempt(true, false, false);
+        Assert.False(compatibility.UseExtendedFlags);
+    }
+
+    [Fact]
+    public void WorkingLegacyFormatSurvivesReconnectAndQualityChange()
+    {
+        var compatibility = new StreamLoginCompatibility();
+        compatibility.ObserveAttempt(true, false, false);
+        Assert.False(compatibility.UseExtendedFlags);
+        compatibility.ObserveAttempt(true, true, true);
+        compatibility.ObserveAttempt(true, false, true);
+        compatibility.ObserveAttempt(false, false, false);
+        compatibility.ObserveAttempt(true, false, false);
+        Assert.False(compatibility.UseExtendedFlags);
+    }
+
+    [Fact]
+    public void AuthenticationFailureAndDeliberateCancellationDoNotConsumeFallback()
+    {
+        var compatibility = new StreamLoginCompatibility();
+        compatibility.ObserveAttempt(false, false, false);
+        compatibility.ObserveAttempt(true, false, true);
+        Assert.True(compatibility.UseExtendedFlags);
+        compatibility.ObserveAttempt(true, false, false);
+        compatibility.ObserveAttempt(false, false, false);
+        compatibility.ObserveAttempt(true, false, true);
+        Assert.False(compatibility.UseExtendedFlags);
     }
 
     [Fact]
