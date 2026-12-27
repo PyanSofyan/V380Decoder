@@ -60,7 +60,7 @@ jobs=${BUILD_JOBS:-2}
   export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
   ./configure --arch="$arch" --target-os="$os" --cross-prefix="$host-" \
     --enable-cross-compile --enable-static --disable-shared --enable-gpl --enable-libx264 \
-    --pkg-config-flags=--static --extra-cflags="-I$prefix/include" \
+    --pkg-config=pkg-config --pkg-config-flags=--static --extra-cflags="-I$prefix/include" \
     --extra-ldflags="-L$prefix/lib -static" \
     --disable-autodetect --disable-network --disable-doc --disable-debug \
     --disable-ffplay --disable-ffprobe --disable-everything --enable-ffmpeg \
