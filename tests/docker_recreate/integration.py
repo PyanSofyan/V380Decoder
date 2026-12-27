@@ -75,6 +75,11 @@ def main():
             # container remains stopped and retains its existing mounts.
             run("stop", b)
             _, originals = r.snapshot(api, a)
+            # Docker can enumerate multiple mount points in different orders.
+            # Deliberately reorder the preview, so we exercise that case even
+            # when the daemon happens to return the same order twice.
+            for original in originals:
+                original["Mounts"] = list(reversed(original.get("Mounts") or []))
             r.recreate(api, originals, new, 1, publish)
             publish.assert_called_once()
             assert api.inspect(a)["Image"] == new
