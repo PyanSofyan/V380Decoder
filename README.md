@@ -318,6 +318,42 @@ http://192.168.1.3:8080/onvif/device_service
 - ✅ Media profiles
 - ✅ Device discovery
 
+## Camera monitoring
+
+Enable the read-only JSON endpoint with `--enable-api --secure` (RTSP mode):
+
+```bash
+curl --digest -u admin http://192.168.1.3:8080/api/metrics
+```
+
+The existing `GET /api/status` behavior is unchanged. Metrics require authentication (Basic or Digest);
+without `--secure`, the endpoint returns HTTP 403, and without `--enable-api`, it is not registered.
+Use a trusted management network or HTTPS reverse proxy; HTTP Basic does not encrypt credentials.
+Responses are not cacheable. Credentials, tickets, AES keys and exception text are not returned.
+
+The flat JSON schema (`schema_version: 1`) includes camera identity, last successful connection information,
+connection attempts, protocol errors, validated transport fragments, media statistics and RTSP subscribers.
+It is intended for a single poll with dependent Zabbix items.
+
+- `*_total` counters are process-local and survive reconnects, but reset on process restart.
+  Reconnect attempts count each new attempt after the first (including deliberate quality changes).
+  Deliberate cancellation is not a receive error.
+- `stream_connected` means stream login and start succeeded, not that media has arrived.
+  Video/audio health requires a validated frame in the **current** stream within 15 seconds;
+  disconnected/awaiting media reports unhealthy. Codec details apply to the current session.
+  Frame and packet ages track the last observation across reconnects; -1 means never observed.
+  Unix timestamps use wall time; ages, rates and uptime use monotonic time.
+- `*_10s` rates are approximate rolling rates over ten one-second buckets, divided by ten
+  (including startup/idle periods). Upstream bytes count only complete valid 12-byte
+  media headers and their payloads, not handshake traffic, TCP/IP overhead or partial fragments.
+  Media bytes count validated output payloads, not RTP overhead or total bytes sent to clients.
+- `audio_codec` identifies input encoding and, when converted, output encoding (e.g. `IMA_ADPCM_to_PCMU`).
+  `audio_skipped_frames_total` counts attempted audio frames rejected or awaiting confirmation,
+  not audio intentionally ignored in video-only mode.
+- RTSP clients count active TCP sessions; playing clients and track subscribers are subsets.
+  UDP clients have at least one configured UDP track and are playing. Compatibility clients
+  request the H.264-compatible route, not necessarily transcoding.
+
 ## Web UI & REST API
 
 Control your camera through a web interface or REST API.

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,6 +8,12 @@ namespace V380Decoder.src
     public class V380Client : IDisposable
     {
         public SnapshotManager snapshotManager { get; private set; }
+        private readonly CameraMonitoring monitoring = new();
+
+        internal CameraMetricsSnapshot GetMetrics(string cameraName, RtspServer rtsp, int httpPort, int rtspPort) =>
+            monitoring.Snapshot(deviceId.ToString(), cameraName, ip, port,
+                source == SourceStream.Cloud ? "cloud" : "lan", StreamInfo, Volatile.Read(ref deviceInfo),
+                rtsp, httpPort, rtspPort);
         private TcpClient authClient, streamClient;
         private NetworkStream authStream, streamStream;
         private readonly object streamSendLock = new();
@@ -138,36 +145,60 @@ namespace V380Decoder.src
                 bool permanentFailure = false;
                 bool attemptedStream = false;
                 sessionMediaFrames = 0;
+                bool streaming = false;
+                monitoring.BeginConnection();
                 try
                 {
                     if (previousQuality.HasValue && previousQuality != quality)
                         ResetQualityMedia(rtsp);
                     previousQuality = quality;
+                    long authStart = Stopwatch.GetTimestamp();
                     int auth = GetAuthTicket(attempt.Token);
+                    monitoring.SetAuthDuration((long)Stopwatch.GetElapsedTime(authStart).TotalMilliseconds);
                     if (auth == -1) permanentFailure = true;
+                    if (!attempt.IsCancellationRequested)
+                    {
+                        if (auth == 1) monitoring.Authenticated(deviceVersion);
+                        else monitoring.AuthenticationFailed(permanentFailure);
+                    }
 
                     if (auth == 1 && !attempt.IsCancellationRequested)
                     {
                         attemptedStream = true;
-                        if (StreamLogin(attempt.Token, quality, compatibility.UseExtendedFlags))
+                        long loginStart = Stopwatch.GetTimestamp();
+                        bool loggedIn = StreamLogin(attempt.Token, quality, compatibility.UseExtendedFlags);
+                        monitoring.SetStreamLoginDuration((long)Stopwatch.GetElapsedTime(loginStart).TotalMilliseconds);
+                        if (loggedIn)
                         {
                             attempt.Token.ThrowIfCancellationRequested();
+                            monitoring.SetCommunicationVersion(communicationVersion);
                             if (StartStream())
                             {
+                                streaming = true;
+                                monitoring.Streaming();
                                 lock (qualityLock)
                                     if (!attempt.IsCancellationRequested) connectedQuality = quality;
                                 ReceiveFrames(mode, rtsp, attempt.Token, initialMediaTimeoutMilliseconds);
                             }
+                            else if (!attempt.IsCancellationRequested) monitoring.StreamLoginFailed();
                         }
+                        else if (!attempt.IsCancellationRequested) monitoring.StreamLoginFailed();
                     }
                 }
                 catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
+                    if (!attempt.IsCancellationRequested)
+                    {
+                        if (streaming) monitoring.ReceiveError();
+                        else if (attemptedStream) monitoring.StreamLoginFailed();
+                        else monitoring.AuthenticationFailed(false);
+                    }
                     Console.Error.WriteLine($"[ERROR] Connection attempt failed: {ex.Message}");
                 }
                 finally
                 {
+                    monitoring.Disconnected();
                     CloseStream();
                     lock (qualityLock) connectedQuality = null;
                 }
@@ -195,6 +226,7 @@ namespace V380Decoder.src
                     lock (qualityLock) qualityAttempt = null;
                 }
             }
+            monitoring.Stopped();
         }
 
         public int GetAuthTicket() => GetAuthTicket(CancellationToken.None);
@@ -311,6 +343,7 @@ namespace V380Decoder.src
                 LogUtils.debug($"[AUTH] domain: {domain}");
 
                 deviceVersion = version;
+                monitoring.SetDeviceIdentity(deviceType, camType, (int)vendorId);
                 sessionId = session;
                 authTicket = ticket;
 
@@ -540,6 +573,7 @@ namespace V380Decoder.src
                 {
                     if (needReconnect)
                     {
+                        if (!ct.IsCancellationRequested) monitoring.ReceiveError();
                         Console.Error.WriteLine("[STREAM] lost; requesting fresh authentication.");
                         break;
                     }
@@ -557,6 +591,7 @@ namespace V380Decoder.src
 
                     if (header12[0] != 0x7F)
                     {
+                        monitoring.InvalidHeader();
                         continue;
                     }
 
@@ -567,6 +602,7 @@ namespace V380Decoder.src
 
                     if (payLen == 0 || payLen > 20000 || totalFrame == 0 || curFrame >= totalFrame)
                     {
+                        monitoring.InvalidHeader();
                         if (type is 0x1A or 0x16) audioAssembler.Discard();
                         Console.Error.WriteLine($"[SKIP] invalid header type=0x{type:X2} total={totalFrame} cur={curFrame} len={payLen}");
                         continue;
@@ -574,6 +610,7 @@ namespace V380Decoder.src
 
                     if (payloadBuf.Length < payLen) payloadBuf = new byte[payLen];
                     if (!ReadExact(streamStream, payloadBuf, 0, payLen, readToken)) continue;
+                    monitoring.PacketReceived(payLen);
 
                     // Count complete, valid transport fragments regardless of the
                     // output mode, including audio and unknown media types.
@@ -610,6 +647,7 @@ namespace V380Decoder.src
                         continue;
                     }
 
+                    monitoring.UnknownPacket();
                     Console.Error.WriteLine($"[FRAME] unknown type=0x{type:X2} len={payLen}");
                 }
             }
@@ -619,10 +657,12 @@ namespace V380Decoder.src
             }
             catch (OperationCanceledException) when (initialMedia.IsCancellationRequested)
             {
+                if (!ct.IsCancellationRequested) monitoring.ReceiveError();
                 Console.Error.WriteLine("[RECV] No usable media before startup deadline");
             }
             catch (Exception ex)
             {
+                if (!ct.IsCancellationRequested) monitoring.ReceiveError();
                 Console.Error.WriteLine($"[RECV] {ex.Message}");
             }
             finally
@@ -643,6 +683,7 @@ namespace V380Decoder.src
         {
             if (full.Length <= 16)
             {
+                monitoring.VideoDecodeError();
                 Console.Error.WriteLine($"[VIDEO] short frame type=0x{rawType:X2} len={full.Length}");
                 return;
             }
@@ -653,6 +694,7 @@ namespace V380Decoder.src
 
             if (!TryExtractVideoPayload(full, codec, needDecrypt, out byte[] payload))
             {
+                monitoring.VideoDecodeError();
                 Console.Error.WriteLine(
                     $"[VIDEO] no valid {codec} Annex-B payload type=0x{rawType:X2} len={full.Length}");
                 return;
@@ -668,6 +710,9 @@ namespace V380Decoder.src
             bool isKeyframe = rawType is 0x00 or 0x28;
 
             UpdateVideoInfo(payload, codec, frameRate, isKeyframe);
+            monitoring.VideoDecoded(payload.Length, isKeyframe,
+                videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
+                videoPayloadDecoder.SelectedHeaderSize, videoPayloadDecoder.LastScore);
             snapshotManager.UpdateFrame(
                 payload, frameWidth, frameheight, isKeyframe, codec);
 
@@ -723,6 +768,7 @@ namespace V380Decoder.src
             };
             if (!success)
             {
+                monitoring.AudioSkipped();
                 var status = audioPayloadDecoder.Status;
                 if (status is not (AudioDecodeStatus.AwaitingConfirmation or AudioDecodeStatus.Duplicate) &&
                     Environment.TickCount64 >= nextAudioDiagnostic)
@@ -740,6 +786,7 @@ namespace V380Decoder.src
             {
                 if (nativeOutputType.HasValue && nativeOutputType.Value != rawType)
                 {
+                    monitoring.AudioSkipped();
                     if (Environment.TickCount64 >= nextAudioDiagnostic)
                     {
                         Console.Error.WriteLine("[AUDIO] native format changed; refusing mixed codecs on stdout");
@@ -756,6 +803,8 @@ namespace V380Decoder.src
                 Console.Error.WriteLine(
                     $"[AUDIO] type=0x16 codec=IMA-ADPCM header={audioPayloadDecoder.HeaderSize} " +
                     $"decrypt={audioPayloadDecoder.Decrypts} output={AudioOutput.Describe(format, true)}");
+
+            monitoring.AudioDecoded(payload.Length, CameraMonitoring.AudioCodecName(rawType, format));
 
             if (outputMode == OutputMode.Audio)
             {
@@ -1084,7 +1133,7 @@ namespace V380Decoder.src
 
         public DeviceInfo GetDeviceInfo()
         {
-            return deviceInfo;
+            return Volatile.Read(ref deviceInfo);
         }
 
         public void SetDeviceInfo()
@@ -1095,7 +1144,7 @@ namespace V380Decoder.src
             {
                 if (dev.DevId == deviceId.ToString())
                 {
-                    deviceInfo = dev;
+                    Volatile.Write(ref deviceInfo, dev);
                     break;
                 }
             }

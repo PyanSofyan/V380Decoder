@@ -15,6 +15,7 @@ namespace V380Decoder.src
     public class WebServer
     {
         private readonly V380Client client;
+        private readonly RtspServer rtsp;
         private readonly int httpPort;
         private readonly int rtspPort;
         private readonly bool enableApi;
@@ -42,11 +43,12 @@ namespace V380Decoder.src
             string password,
             string advertisedHttpUrl = null,
             string advertisedRtspUrl = null,
-            string cameraName = null)
+            string cameraName = null, RtspServer rtsp = null)
         {
             this.httpPort = httpPort;
             this.rtspPort = rtspPort;
             this.client = client;
+            this.rtsp = rtsp;
             this.enableApi = enableApi;
             this.enableOnvif = enableOnvif;
             this.enableMjpeg = enableMjpeg;
@@ -188,6 +190,14 @@ namespace V380Decoder.src
                     status = "running",
                     timestamp = DateTime.Now
                 }));
+
+                // Identity, network and health details are available only in secure mode.
+                api.MapGet("/api/metrics", (HttpContext ctx) =>
+                {
+                    ctx.Response.Headers.CacheControl = "no-store";
+                    if (!secure) return Results.Problem("Metrics require --secure", statusCode: 403);
+                    return Results.Ok(client.GetMetrics(cameraName, rtsp, BoundPort, rtspPort));
+                });
             }
 
             if (enableOnvif)
