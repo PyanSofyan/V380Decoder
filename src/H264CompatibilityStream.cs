@@ -27,7 +27,9 @@ internal sealed class H264CompatibilityStream : IDisposable
     internal H264CompatibilityStream(VideoStreamInfo input, Action<FrameData> output)
     {
         Info = OutputInfo(input);
-        var start = new ProcessStartInfo("ffmpeg")
+        var installation = FFmpegResolver.Current;
+        if (installation?.H264Compatibility != true) throw new IOException("FFmpeg with HEVC decoder and libx264 is required for H.264 compatibility");
+        var start = new ProcessStartInfo(installation.Path)
         { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         string[] args = ["-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
             "-threads", "1", "-f", "hevc", "-r", input.FrameRate.ToString(), "-i", "pipe:0", "-an",

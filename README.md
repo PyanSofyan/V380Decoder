@@ -25,7 +25,7 @@ or go backwards. Video uses the frame header rate when valid, otherwise
 backpressure cannot block camera reception; after overflow it resumes at
 a keyframe.
 
-Run the decryption, SDP, RTP transport, and snapshot color regression tests:
+Run the decryption, SDP, RTP transport, and snapshot, FFmpeg and color regression tests:
 
 ```bash
 dotnet test tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release
@@ -114,7 +114,7 @@ camera format, so logs from additional models are welcome.
 ## Requirements
 
 - .NET 10 SDK (for building from source)
-- FFmpeg (required for H.265 snapshots/MJPEG; optional for H.264-only use)
+- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; optional for native RTSP-only use)
 
 ## Command Line Arguments
 
@@ -132,7 +132,8 @@ camera format, so logs from additional models are welcome.
 | `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
-| `--enable-mjpeg` | `false` | No | Enable Mjpeg stream |
+| `--enable-mjpeg` | `false` | No | Enable MJPEG stream |
+| `--ffmpeg-path` | bundled/system | No | Explicit FFmpeg executable path (also `V380_FFMPEG_PATH`) |
 | `--rtsp-port` | `8554` | No | RTSP server port |
 | `--http-port` | `8080` | No | Web server port (for ONVIF/API) |
 | `--secure` | `false` | No | Enable authentication for ONVIF, RTSP and API. Uses the same username and password as the V380 camera |
@@ -439,7 +440,7 @@ docker build -t v380decoder .
 docker run -d --restart unless-stopped --network host v380decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-onvif --enable-api
 ```
 
-The Docker image includes FFmpeg, so H.265 snapshots and MJPEG work without an
+The Docker image includes FFmpeg, so H.264/H.265 snapshots and MJPEG work without an
 additional package installation.
 
 ## Acknowledgements
@@ -447,3 +448,28 @@ additional package installation.
 - [prsyahmi/v380](https://github.com/prsyahmi/v380) - Original V380 reverse engineering work
 - [Cyberlink Security](https://cyberlinksecurity.ie/vulnerabilities-to-exploit-a-chinese-ip-camera/) - V380 vulnerability research
 - Tools used: [Wireshark](https://www.wireshark.org/), [PacketSender](https://packetsender.com/), [JADX](https://github.com/skylot/jadx), [Ghidra](https://github.com/NationalSecurityAgency/ghidra), [Frida](https://github.com/frida/frida)
+
+### FFmpeg distribution and RTSP-only installations
+
+Release archives ship an architecture-matched FFmpeg executable alongside
+V380Decoder. No separate installation is needed for those archives. When
+building from source, supply a system FFmpeg with H.264/HEVC decoders, MJPEG
+encoder and (for legacy HEVC viewers) libx264, or use the bundled build script.
+The resolver checks an explicit `--ffmpeg-path` / `V380_FFMPEG_PATH` first,
+then the application directory, then absolute directories in PATH. An invalid
+explicit override fails startup rather than silently selecting another binary.
+
+Without FFmpeg, native H.264/H.265 RTSP and audio remain available. Snapshot
+and MJPEG routes return HTTP 503 rather than silently waiting, and ONVIF
+reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
+HEVC-to-H.264 compatibility requires FFmpeg with libx264.
+
+ImageSharp and H264Sharp are no longer required, even when building from source.
+The prior H.264-only JPEG fallback is intentionally removed; source-only users
+who need snapshots/MJPEG should install FFmpeg or use a packaged release.
+
+The release workflow builds pinned FFmpeg and x264 source for each supported
+architecture, and tests decoding, encoding and JPEG output. FFmpeg is
+GPL-2.0-or-later when built with libx264. License notices and the executable
+checksum are included with the binary; the corresponding source and build
+script are distributed as `ffmpeg-sources.tar.gz` in the same release.

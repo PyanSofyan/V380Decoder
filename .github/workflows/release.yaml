@@ -11,8 +11,12 @@ on:
         required: true
 
 jobs:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg-build.yml
+
   build:
     name: Build ${{ matrix.rid }}
+    needs: ffmpeg
     runs-on: ${{ matrix.os }}
     
     strategy:
@@ -78,6 +82,23 @@ jobs:
             -o ./output/${{ matrix.rid }}
         shell: bash
         
+      - name: Download bundled FFmpeg
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.rid }}
+          path: ./ffmpeg-bundle
+
+      - name: Include FFmpeg and license notices
+        shell: bash
+        run: |
+          if [[ -f ./ffmpeg-bundle/ffmpeg-sources.tar.gz ]]; then
+            mv ./ffmpeg-bundle/ffmpeg-sources.tar.gz ./ffmpeg-sources.tar.gz
+          fi
+          cp ./ffmpeg-bundle/* ./output/${{ matrix.rid }}/
+          if [[ "${{ matrix.rid }}" == linux-* ]]; then
+            chmod +x ./output/${{ matrix.rid }}/ffmpeg
+          fi
+
       - name: Package Linux
         if: startsWith(matrix.rid, 'linux-')
         run: |
@@ -105,6 +126,7 @@ jobs:
           path: |
             V380Decoder-${{ matrix.rid }}.tar.gz
             V380Decoder-${{ matrix.rid }}.tar.gz.sha256
+            ffmpeg-sources.tar.gz
           
       - name: Upload Windows
         if: startsWith(matrix.rid, 'win-')
@@ -170,6 +192,9 @@ jobs:
           - Web UI: `http://192.168.1.3:8080`
           - ONVIF: `http://192.168.1.3:8080/onvif/device_service`
           - Snapshot: `http://192.168.1.3:8080/snapshot`
+
+          FFmpeg is included in each platform archive. Its corresponding source
+          and build script are provided in the ffmpeg-sources.tar.gz release asset.
         
           EOF
         

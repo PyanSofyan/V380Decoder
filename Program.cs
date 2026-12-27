@@ -50,6 +50,7 @@ if (args.Length > 0)
     string onvifUrl, advertisedRtspUrl;
     try
     {
+        FFmpegResolver.Configure(ArgParser.GetArg(args, "--ffmpeg-path", Environment.GetEnvironmentVariable("V380_FFMPEG_PATH") ?? ""));
         onvifUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--onvif-url", ""), "http", "https");
         advertisedRtspUrl = OnvifEndpoints.Validate(ArgParser.GetArg(args, "--rtsp-url", ""), "rtsp");
     }
@@ -249,6 +250,7 @@ SERVER OPTIONS:
   --rtsp-url <url>       Public RTSP URI when published ports differ, e.g. rtsp://192.168.1.3:8554/live
 
   --enable-mjpeg         Enable MJPEG stream for access through browser.
+  --ffmpeg-path <path>   Override bundled or system FFmpeg executable.
 
   --secure               Enable authentication for ONVIF, RTSP, and API.
                          Uses the same username and password as the V380 camera.                       

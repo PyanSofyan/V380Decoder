@@ -1,0 +1,78 @@
+name: Build bundled FFmpeg
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - 'scripts/build-ffmpeg.sh'
+      - 'scripts/test-bundled-ffmpeg.py'
+      - '.github/workflows/ffmpeg-build.yml'
+      - '.github/workflows/release.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            packages: gcc
+            runner: ''
+          - rid: linux-arm64
+            packages: gcc-aarch64-linux-gnu qemu-user-static
+            runner: qemu-aarch64-static
+          - rid: linux-arm
+            packages: gcc-arm-linux-gnueabihf qemu-user-static
+            runner: qemu-arm-static
+          - rid: win-x64
+            packages: gcc-mingw-w64-x86-64
+            runner: windows
+          - rid: win-x86
+            packages: gcc-mingw-w64-i686
+            runner: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config nasm $PACKAGES
+      - name: Build pinned FFmpeg and x264
+        run: bash scripts/build-ffmpeg.sh ${{ matrix.rid }} "$RUNNER_TEMP/ffmpeg"
+      - name: Test Linux binary
+        if: matrix.runner != 'windows'
+        env:
+          EMULATOR: ${{ matrix.runner }}
+        run: |
+          binary="$RUNNER_TEMP/ffmpeg/ffmpeg"
+          if [[ -n "$EMULATOR" ]]; then
+            printf '#!/bin/sh\nexec %s "%s" "$@"\n' "$EMULATOR" "$binary" > "$RUNNER_TEMP/run-ffmpeg"
+            chmod +x "$RUNNER_TEMP/run-ffmpeg"
+            binary="$RUNNER_TEMP/run-ffmpeg"
+          fi
+          python3 scripts/test-bundled-ffmpeg.py "$binary"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.rid }}
+          path: ${{ runner.temp }}/ffmpeg/*
+          if-no-files-found: error
+  test-windows:
+    runs-on: windows-latest
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.rid }}
+          path: ffmpeg
+      - name: Test Windows binary
+        run: python scripts/test-bundled-ffmpeg.py ./ffmpeg/ffmpeg.exe

@@ -13,14 +13,14 @@ internal static class OnvifServices
         new XElement(D + "System", new XAttribute("DiscoveryResolve", false), new XAttribute("DiscoveryBye", false), new XAttribute("RemoteDiscovery", false),
             new XAttribute("SystemBackup", false), new XAttribute("SystemLogging", false), new XAttribute("FirmwareUpgrade", false)));
 
-    public static string GetServices(HttpContext ctx, bool includeCapabilities)
+    public static string GetServices(HttpContext ctx, bool includeCapabilities, bool snapshots = true)
     {
         string url = OnvifEndpoints.HttpBase(ctx);
         var services = new[]
         {
             (D.NamespaceName, "device_service", DeviceCapabilities()),
-            (OnvifSoap.Media2, "media2_service", OnvifMedia.Capabilities(true)),
-            (OnvifSoap.Media1, "media_service", OnvifMedia.Capabilities(false)),
+            (OnvifSoap.Media2, "media2_service", OnvifMedia.Capabilities(true, snapshots)),
+            (OnvifSoap.Media1, "media_service", OnvifMedia.Capabilities(false, snapshots)),
             ("http://www.onvif.org/ver20/ptz/wsdl", "ptz_service", new XElement((XNamespace)"http://www.onvif.org/ver20/ptz/wsdl" + "Capabilities")),
             ("http://www.onvif.org/ver20/imaging/wsdl", "imaging_service", new XElement((XNamespace)"http://www.onvif.org/ver20/imaging/wsdl" + "Capabilities"))
         };

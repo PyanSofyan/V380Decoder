@@ -62,17 +62,17 @@ internal static class OnvifMedia
         return result;
     }
 
-    internal static XElement Capabilities(bool media2)
+    internal static XElement Capabilities(bool media2, bool snapshots = true)
     {
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
-        return new XElement(ns + "Capabilities", new XAttribute("SnapshotUri", true),
+        return new XElement(ns + "Capabilities", new XAttribute("SnapshotUri", snapshots),
             new XElement(ns + "ProfileCapabilities", new XAttribute("MaximumNumberOfProfiles", ProfileCount),
                 media2 ? new XAttribute("ConfigurationsSupported", "VideoSource AudioSource VideoEncoder AudioEncoder PTZ") : null),
             new XElement(ns + "StreamingCapabilities", media2 ? new XAttribute("RTSPStreaming", true) : null,
                 new XAttribute("RTPMulticast", false), new XAttribute("RTP_RTSP_TCP", true)));
     }
 
-    public static string Handle(OnvifSoap request, HttpContext ctx, VideoStreamInfo info, int rtspPort, RtspAudioCodec audioCodec = RtspAudioCodec.Pcma)
+    public static string Handle(OnvifSoap request, HttpContext ctx, VideoStreamInfo info, int rtspPort, RtspAudioCodec audioCodec = RtspAudioCodec.Pcma, bool snapshots = true, bool compatibilityAvailable = true)
     {
         bool media2 = request.Namespace == OnvifSoap.Media2;
         if (!media2 && request.Namespace != OnvifSoap.Media1) return null;
@@ -80,6 +80,11 @@ internal static class OnvifMedia
         if (compatibility) info = H264CompatibilityStream.OutputInfo(info);
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         string action = request.Action;
+        if (compatibility && !compatibilityAvailable && action is
+            "GetProfiles" or "GetProfile" or "GetStreamUri" or
+            "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
+            "GetVideoEncoderConfigurationOptions" or "GetCompatibleVideoEncoderConfigurations")
+            return OnvifSoap.Fault("ActionNotSupported", "FFmpeg with libx264 is required; use Media2 for native HEVC");
         string Reply(params object[] fields) => OnvifSoap.Envelope(new XElement(ns + (action + "Response"), fields));
 
         // Never search the SOAP body with regex or rewrite serialized XML.
@@ -122,6 +127,7 @@ internal static class OnvifMedia
                 return media2 ? Reply(new XElement(ns + "Uri", uri)) : Reply(new XElement(ns + "MediaUri",
                     E("Uri", uri), E("InvalidAfterConnect", false), E("InvalidAfterReboot", false), E("Timeout", "PT0S")));
             case "GetSnapshotUri":
+                if (!snapshots) return OnvifSoap.Fault("ActionNotSupported", "FFmpeg snapshot decoding is unavailable");
                 string snapshot = OnvifEndpoints.SnapshotUri(ctx);
                 return media2 ? Reply(new XElement(ns + "Uri", snapshot)) : Reply(new XElement(ns + "MediaUri",
                     E("Uri", snapshot), E("InvalidAfterConnect", false), E("InvalidAfterReboot", false), E("Timeout", "PT0S")));
@@ -160,7 +166,7 @@ internal static class OnvifMedia
                     new XElement(T + "BitrateList", E("Items", 64)), new XElement(T + "SampleRateList", E("Items", 8)));
                 return media2 ? Reply(option) : Reply(new XElement(ns + "Options", option));
             case "GetServiceCapabilities":
-                return Reply(Capabilities(media2));
+                return Reply(Capabilities(media2, snapshots));
             default: return media2 ? OnvifSoap.Fault("ActionNotSupported", action) : null;
         }
     }

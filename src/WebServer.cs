@@ -95,7 +95,9 @@ namespace V380Decoder.src
             Console.Error.WriteLine($"[SNAPSHOT] http://{ipAddress}:{httpPort}/snapshot");
             api.MapGet("/snapshot", async (HttpContext ctx) =>
             {
-                var jpeg = await client.snapshotManager.GetSnapshotAsync(timeoutMs: 5000);
+                if (!client.snapshotManager.IsAvailable)
+                    return Results.Problem("FFmpeg snapshot decoding is unavailable", statusCode: 503);
+                var jpeg = await client.snapshotManager.GetSnapshotAsync(timeoutMs: 5000, cancellation: ctx.RequestAborted);
 
                 if (jpeg == null)
                     return Results.Problem("No snapshot available yet", statusCode: 503);
@@ -109,6 +111,8 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[MJPEG] http://{ipAddress}:{httpPort}/mjpeg");
                 api.MapGet("/mjpeg", async (HttpContext ctx, CancellationToken ct) =>
                 {
+                    if (!client.snapshotManager.IsAvailable)
+                    { ctx.Response.StatusCode = 503; await ctx.Response.WriteAsync("FFmpeg MJPEG decoding is unavailable", ct); return; }
                     const string boundary = "mjpegframe";
                     ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={boundary}";
                     ctx.Response.Headers.CacheControl = "no-cache";
@@ -143,7 +147,7 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[WEB] http://{ipAddress}:{httpPort}");
                 Console.Error.WriteLine($"[API] http://{ipAddress}:{httpPort}/api/");
 
-                api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg), "text/html"));
+                api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg && client.snapshotManager.IsAvailable), "text/html"));
 
                 api.MapPost("/api/ptz/right", () => { client.PtzRight(); LogUtils.debug("[API] PTZ Right"); return Results.Ok(new StatusResponse { status = "ok", timestamp = DateTime.UtcNow }); });
                 api.MapPost("/api/ptz/left", () => { client.PtzLeft(); LogUtils.debug("[API] PTZ Left"); return Results.Ok(new StatusResponse { status = "ok", timestamp = DateTime.UtcNow }); });
