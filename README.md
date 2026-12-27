@@ -559,6 +559,58 @@ docker run -d --restart unless-stopped --network host v380decoder --id 12345678 
 The Docker image includes FFmpeg, so H.264/H.265 snapshots and MJPEG work without an
 additional package installation.
 
+#### Safely update standalone Docker containers
+
+On a Linux host with local Docker Engine (API 1.41+), Git and Python 3, use
+[`scripts/recreate_v380.sh`](scripts/recreate_v380.sh). Select a reference
+container explicitly. The script previews **all standalone containers using the
+reference's exact image ID**, including stopped containers, regardless of tag or
+name. Retained backups are excluded. Review the list before applying:
+
+```bash
+sudo V380_REFERENCE=my-v380-camera ./scripts/recreate_v380.sh
+sudo V380_REFERENCE=my-v380-camera ./scripts/recreate_v380.sh --apply
+```
+
+Defaults: `V380_DIR=/opt/v380`, `V380_IMAGE=v380decoder:latest`,
+`V380_CHECK_SECONDS=5` (1–600 seconds), and
+`V380_EXPECTED_REPOSITORY=PyanSofyan/V380Decoder` (override for a trusted fork).
+The working tree must be clean and on `main` with the expected GitHub origin.
+The script fast-forwards to the fetched upstream commit, builds an image
+without changing the destination tag, then recreates containers by immutable
+image ID. Both Docker CLI and API use the same local Unix socket. It does not
+publish the new tag until startup checks succeed.
+
+Supported settings include command/entrypoint, environment, restart policy,
+fixed published ports, bind mounts, named and anonymous volumes, and local
+bridge/host networking. Compose/Swarm, remote Docker contexts, shared namespaces,
+dynamic host ports, static network addresses, and unsupported mounts/networks
+are rejected before stopping containers. Use the original orchestration tool
+for managed containers.
+
+The script attempts to restore all changed containers if a replacement fails,
+including on SIGINT/SIGTERM. Running containers must remain running without
+restarts for the configured interval; when a health check exists it must become
+healthy. Stopped containers stay stopped. A successful startup check **does
+not** validate RTSP, audio, ONVIF or real cameras.
+
+By default, the original containers remain stopped as
+`v380backup-<transaction>-<name>` with restart disabled. After checking live
+streams, remove those specific backups with `docker rm <backup-name>` (without
+`-v`). To restore one manually, stop and remove its replacement without `-v`,
+rename its backup to the original name, restore the restart policy printed by
+the script (including the original retry count for an `on-failure` policy),
+and start it only if it was previously running. Inspect container IDs before
+manual changes. Add `--remove-backups` to `--apply` only if you deliberately
+want automatic removal after startup checks.
+
+Container writable layers are **not** migrated to replacements; use volumes or
+bind mounts for persistent data. Backups and replacements share mounted data:
+rollback cannot undo writes to that data. Back up important volumes separately.
+Plan for downtime, do not modify the affected containers concurrently, and
+inspect retained originals if the host/daemon crashes or the script is forcibly
+killed. Automatic rollback is best-effort if Docker becomes unavailable.
+
 ## Acknowledgements
 
 - [prsyahmi/v380](https://github.com/prsyahmi/v380) - Original V380 reverse engineering work

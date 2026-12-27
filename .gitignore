@@ -53,3 +53,6 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+# Python maintenance tools
+__pycache__/
+*.pyc

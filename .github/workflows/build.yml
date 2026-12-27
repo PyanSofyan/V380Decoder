@@ -27,3 +27,14 @@ jobs:
                    for p in framework.get(key, [])}
           assert not ({"sixlabors.imagesharp", "h264sharp"} & names), names
           PYTHON
+
+  docker-recreate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Docker recreation logic
+        run: |
+          sh -n scripts/recreate_v380.sh
+          python3 -m unittest discover -s tests/docker_recreate -p 'test_*.py'
+      - name: Exercise recreation against a disposable Docker Engine fixture
+        run: python3 tests/docker_recreate/integration.py
