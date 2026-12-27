@@ -84,7 +84,7 @@ internal sealed class OnvifSoap
 
     internal static string Envelope(XElement operation) => new XDocument(
         new XElement((XNamespace)Soap12 + "Envelope", new XAttribute(XNamespace.Xmlns + "s", Soap12),
-            new XAttribute(XNamespace.Xmlns + "tt", Schema), new XElement((XNamespace)Soap12 + "Body", operation))).ToString();
+            new XAttribute(XNamespace.Xmlns + "tt", Schema), new XElement((XNamespace)Soap12 + "Body", operation))).ToString(SaveOptions.DisableFormatting);
 
     internal static string Fault(string code, string reason) => Envelope(new XElement((XNamespace)Soap12 + "Fault",
         new XElement((XNamespace)Soap12 + "Code", new XElement((XNamespace)Soap12 + "Value", "s:Sender"),
@@ -117,6 +117,8 @@ internal sealed class OnvifSoap
                 new XElement(ns + "Action", Namespace + "/" + Action + "Response"), new XElement(ns + "MessageID", "urn:uuid:" + Guid.NewGuid()),
                 new XElement(ns + "RelatesTo", addressing.Value), new XElement(ns + "To", destination)));
         }
-        return doc.ToString();
+        // Legacy NVRs may reject large, indented SOAP replies. Keep every operation compact,
+        // including responses built from XML templates and SOAP 1.1/WS-Addressing conversions.
+        return doc.ToString(SaveOptions.DisableFormatting);
     }
 }

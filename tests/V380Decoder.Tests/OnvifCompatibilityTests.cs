@@ -101,7 +101,9 @@ public class OnvifCompatibilityTests
         envelope.Root.AddFirst(new XElement((XNamespace)version + "Header", new XElement(addressing + "MessageID", "urn:uuid:request"),
             new XElement(addressing + "ReplyTo", new XElement(addressing + "Address", "http://www.w3.org/2005/08/addressing/anonymous"))));
         var request = new OnvifSoap(envelope.ToString());
-        var reply = XDocument.Parse(request.FormatResponse(OnvifServices.GetCapabilities(Context())));
+        string xml = request.FormatResponse(OnvifServices.GetCapabilities(Context()));
+        AssertCompact(xml);
+        var reply = XDocument.Parse(xml);
         Assert.Equal(version, reply.Root.Name.NamespaceName);
         Assert.Equal("urn:uuid:request", reply.Descendants(addressing + "RelatesTo").Single().Value);
         Assert.EndsWith("/GetCapabilitiesResponse", reply.Descendants(addressing + "Action").Single().Value);
@@ -297,7 +299,9 @@ public class OnvifCompatibilityTests
         using var second = new OnvifDiscovery(8082, "camera2", "http://192.0.2.10:9002");
         var header = new XElement((XNamespace)addressing + "MessageID", "urn:uuid:test&escaped");
         string request = Soap("Probe", discovery, header: header);
-        var response = XDocument.Parse(first.BuildProbeMatch(request, "192.0.2.10"));
+        string xml = first.BuildProbeMatch(request, "192.0.2.10");
+        AssertCompact(xml);
+        var response = XDocument.Parse(xml);
         var repeated = XDocument.Parse(first.BuildProbeMatch(request, "192.0.2.10"));
         var other = XDocument.Parse(second.BuildProbeMatch(request, "172.17.0.2"));
         string Id(XDocument d) => d.Descendants((XNamespace)addressing + "EndpointReference").Single().Element((XNamespace)addressing + "Address").Value;
@@ -399,6 +403,84 @@ public class OnvifCompatibilityTests
         Assert.Equal(400, ctx.Response.StatusCode);
         Assert.Contains("ActionNotSupported", response);
     }
+
+    [Fact]
+    public void CompactSoapEnvelopePreservesTextAndEscaping()
+    {
+        const string value = "  Камера & <test>  ";
+        var operation = new XElement((XNamespace)OnvifSoap.Device + "TestResponse",
+            new XElement(T + "Name", value), new XElement(T + "Other", "Main  Sub"));
+        string xml = OnvifSoap.Envelope(operation);
+        AssertCompact(xml);
+        var doc = XDocument.Parse(xml);
+        var parsed = doc.Root.Element((XNamespace)OnvifSoap.Soap12 + "Body").Elements().Single();
+        Assert.Equal(operation.Name, parsed.Name);
+        Assert.Equal(operation.Elements().Select(e => (e.Name, e.Value)), parsed.Elements().Select(e => (e.Name, e.Value)));
+        Assert.Equal(value, doc.Descendants(T + "Name").Single().Value);
+
+        // FormatResponse must also compact an indented response without changing its XML content.
+        var request = new OnvifSoap(Soap("Test", OnvifSoap.Device));
+        string formatted = request.FormatResponse(doc.ToString());
+        AssertCompact(formatted);
+        Assert.True(XNode.DeepEquals(doc, XDocument.Parse(formatted)));
+    }
+
+    [Theory]
+    [InlineData(OnvifSoap.Soap11)]
+    [InlineData(OnvifSoap.Soap12)]
+    public async Task AllOnvifHttpResponseKindsAreCompactAndPreserveBothProfiles(string version)
+    {
+        var server = new WebServer(0, 8554, null, true, true, false, false, "", "");
+        server.Start();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{server.BoundPort}") };
+            string contentType = version == OnvifSoap.Soap11 ? "text/xml" : "application/soap+xml";
+            foreach (var (path, ns, action) in new[]
+            {
+                ("/onvif/device_service", OnvifSoap.Device, "GetServices"),
+                ("/onvif/device_service", OnvifSoap.Device, "GetHostname"),
+                ("/onvif/media_service", OnvifSoap.Media1, "GetProfiles"),
+                ("/onvif/media2_service", OnvifSoap.Media2, "GetProfiles"),
+                ("/onvif/ptz_service", OnvifSoap.Ptz, "GetNodes"),
+                ("/onvif/imaging_service", OnvifSoap.Imaging, "GetImagingSettings")
+            })
+            {
+                using var response = await http.PostAsync(path,
+                    new StringContent(Soap(action, ns, version: version), Encoding.UTF8, contentType));
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(contentType, response.Content.Headers.ContentType.MediaType);
+                string xml = await response.Content.ReadAsStringAsync();
+                AssertCompact(xml);
+                var doc = XDocument.Parse(xml);
+                Assert.Equal(version, doc.Root.Name.NamespaceName);
+                var operation = doc.Root.Element((XNamespace)version + "Body").Elements().Single();
+                Assert.Equal((XNamespace)ns + (action + "Response"), operation.Name);
+                if (action == "GetProfiles")
+                    Assert.Equal(new[] { "Profile_1", "Profile_2" },
+                        operation.Elements((XNamespace)ns + "Profiles").Select(e => (string)e.Attribute("token")));
+            }
+
+            using var fault = await http.PostAsync("/onvif/device_service",
+                new StringContent(Soap("UnsupportedOperation", OnvifSoap.Device, version: version), Encoding.UTF8, contentType));
+            Assert.Equal(HttpStatusCode.BadRequest, fault.StatusCode);
+            string faultXml = await fault.Content.ReadAsStringAsync();
+            AssertCompact(faultXml);
+            Assert.Equal((XNamespace)version + "Fault",
+                XDocument.Parse(faultXml).Root.Element((XNamespace)version + "Body").Elements().Single().Name);
+
+            using var invalid = await http.PostAsync("/onvif/device_service",
+                new StringContent("not XML", Encoding.UTF8, contentType));
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            string invalidXml = await invalid.Content.ReadAsStringAsync();
+            AssertCompact(invalidXml);
+            Assert.Contains("Invalid SOAP request", invalidXml);
+        }
+        finally { server.Stop(); }
+    }
+
+    private static void AssertCompact(string xml) =>
+        Assert.Equal(XDocument.Parse(xml).ToString(SaveOptions.DisableFormatting), xml);
 
     private static DefaultHttpContext Context()
     {
