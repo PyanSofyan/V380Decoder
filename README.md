@@ -112,6 +112,20 @@ camera format, so logs from additional models are welcome.
 - Software: `AppEV2W_VA3_V1.3.7.0_20231211`
 - Firmware: `Hw_AWT3610E_XHR_E_V1.0_WF_20230607`
 
+The following additional software/firmware combinations were tested by [AspirantDrago](https://github.com/AspirantDrago):
+
+**Camera 3:**
+- Software: `AppV380E12_V2.6.8.8_20210820`
+- Firmware: `HwV380E12_WF6_AKPTZ_3610S2_D_20180628`
+
+**Camera 4:**
+- Software: `AppV380E31_V1.1.3.5_20211122`
+- Firmware: `HwV380E31_WF6_PTZ_WIFI_20201218`
+
+**Camera 5:**
+- Software: `AppEV3L_VG2_V1.0.5.2_20250102`
+- Firmware: `Hw_HsAkQQWL_4G_QQ_20240412`
+
 ## Requirements
 
 - .NET 10 SDK (for building from source)
