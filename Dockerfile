@@ -22,7 +22,7 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     FFMPEG_PACKAGE_SOURCE=1 BUILD_JOBS="$FFMPEG_BUILD_JOBS" bash scripts/build-ffmpeg.sh "$rid" /out
 
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-resolute AS build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0-resolute AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY V380Decoder.csproj .
