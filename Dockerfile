@@ -1,5 +1,5 @@
 # The native compiler stage preserves the same glibc ABI as portable releases.
-FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS ffmpeg-build
+FROM --platform=$BUILDPLATFORM ubuntu:23.10 AS ffmpeg-build
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG FFMPEG_BUILD_JOBS=2
