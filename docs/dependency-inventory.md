@@ -34,6 +34,10 @@ source remain as documented in the release build information.
 The NuGet inventory records direct and transitive packages, resolved versions,
 dependency requirements per target, declared framework references and
 download dependencies (including runtime packs when reported by NuGet).
+The reader supports NuGet assets formats v3 and v4 (.NET SDK analysis level
+10.0.300 or newer). v4 target aliases are kept separate even if they resolve
+to the same framework. The report records both the assets format version and
+the effective framework; unknown formats are rejected.
 Hashes from the restore file are recorded as restore metadata, not claims
 of independent hash validation. Trimming and single-file packaging mean
 the restore graph is not an exact list of files or code in the final binary.

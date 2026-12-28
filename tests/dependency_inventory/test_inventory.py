@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 import tempfile
@@ -77,6 +78,70 @@ class InventoryTests(unittest.TestCase):
         report = inventory(self.assets, "portable", SHA, "linux-x64")
         self.assertTrue(report["targets"]["net10.0"][0]["direct"])
 
+    def test_v4_net10_graph_all_release_targets(self):
+        # NuGet v4 uses aliases as target keys and contains the effective
+        # framework property in project.frameworks (SDK 10.0.300+).
+        self.assets["version"] = 4
+        self.assets["project"]["frameworks"]["net10.0"].update(
+            framework="net10.0", targetAlias="net10.0")
+        for rid in ("linux-x64", "linux-arm64", "linux-arm", "win-x64", "win-x86"):
+            with self.subTest(rid=rid):
+                assets = copy.deepcopy(self.assets)
+                assets["targets"]["net10.0/" + rid] = assets["targets"].pop("net10.0/linux-x64")
+                report = inventory(assets, "portable", SHA, rid)
+                self.assertEqual(report["nuget_assets_version"], 4)
+                self.assertEqual(report["frameworks"]["net10.0"]["framework"], "net10.0")
+                self.assertTrue(report["targets"]["net10.0/" + rid][0]["direct"])
+                self.assertFalse(report["targets"]["net10.0/" + rid][1]["direct"])
+                self.assertEqual(report["frameworks"]["net10.0"]["download_dependencies"][0]["version"],
+                                 "10.0.16")
+                verify_report(report, rid, SHA)
+
+    def test_v4_distinct_aliases_of_same_framework(self):
+        self.assets["version"] = 4
+        info = self.assets["project"]["frameworks"].pop("net10.0")
+        self.assets["project"]["frameworks"] = {
+            "production": {**info, "framework": "net10.0", "targetAlias": "production"},
+            "development": {**info, "framework": "net10.0", "targetAlias": "development",
+                            "dependencies": {"Transit": {"target": "Package"}}},
+        }
+        graph = self.assets["targets"]["net10.0"]
+        self.assets["targets"] = {"production": graph, "development": graph,
+                                  "production/linux-x64": graph}
+        report = inventory(self.assets, "portable", SHA, "linux-x64")
+        self.assertTrue(report["targets"]["production"][0]["direct"])
+        self.assertFalse(report["targets"]["production"][1]["direct"])
+        self.assertFalse(report["targets"]["development"][0]["direct"])
+        self.assertTrue(report["targets"]["development"][1]["direct"])
+        self.assertEqual(report["frameworks"]["production"]["framework"], "net10.0")
+        self.assertEqual(report["frameworks"]["development"]["framework"], "net10.0")
+
+    def test_v4_unknown_target_no_effective_framework_guess(self):
+        self.assets["version"] = 4
+        info = self.assets["project"]["frameworks"].pop("net10.0")
+        self.assets["project"]["frameworks"]["production"] = {
+            **info, "framework": "net10.0", "targetAlias": "production"}
+        with self.assertRaisesRegex(ValueError, "Unknown target framework"):
+            inventory(self.assets, "test", SHA)
+
+    def test_v4_missing_package_folders(self):
+        self.assets["version"] = 4
+        self.assets["project"]["frameworks"]["net10.0"].update(
+            framework="net10.0", targetAlias="net10.0")
+        del self.assets["packageFolders"]
+        report = inventory(self.assets, "test", SHA)
+        self.assertEqual(len(report["packages"]), 2)
+        self.assertEqual(report["packages"][0]["license"]["kind"], "review")
+
+    def test_v3_ambiguous_alias_rejected(self):
+        info = self.assets["project"]["frameworks"].pop("net10.0")
+        self.assets["project"]["frameworks"] = {
+            "actual1": {**info, "targetAlias": "net10.0"},
+            "actual2": {**info, "targetAlias": "net10.0"},
+        }
+        with self.assertRaisesRegex(ValueError, "Ambiguous legacy target framework"):
+            inventory(self.assets, "test", SHA)
+
     def test_file_evidence(self):
         base = self.nuspec("Direct", "1.0.0", '<license type="file">LICENSE.txt</license>', "")
         (base / "LICENSE.txt").write_text("terms")
@@ -125,9 +190,11 @@ class InventoryTests(unittest.TestCase):
             inventory(self.assets, "test", SHA)
 
     def test_unknown_schema(self):
-        self.assets["version"] = 4
-        with self.assertRaises(ValueError):
-            inventory(self.assets, "test", SHA)
+        for version in (5, 2, "4", None):
+            with self.subTest(version=version):
+                self.assets["version"] = version
+                with self.assertRaisesRegex(ValueError, "Unsupported NuGet assets schema version"):
+                    inventory(self.assets, "test", SHA)
 
     def test_malformed_identity(self):
         self.assets["libraries"]["../1.0.0"] = {"type": "package"}

@@ -70,11 +70,15 @@ def exact_version(value):
 def inventory(assets, scope, source_commit, rid=None):
     if not re.fullmatch("[0-9a-f]{40}", source_commit):
         raise ValueError("Expected complete source commit SHA")
-    if assets.get("version") != 3:
-        raise ValueError("Unsupported NuGet assets schema")
+    assets_version = assets.get("version")
+    # SDK analysis level 10.0.300+ writes v4, whose target and framework
+    # keys are target aliases. Keep v3 support for older SDKs.
+    if type(assets_version) is not int or assets_version not in (3, 4):
+        raise ValueError(f"Unsupported NuGet assets schema version: {assets_version!r}")
     frameworks = assets["project"]["frameworks"]
     targets = assets["targets"]
-    folders = assets["packageFolders"]
+    # NuGet omits packageFolders when no cache directories are recorded.
+    folders = assets.get("packageFolders", {})
     libraries = assets["libraries"]
     if not frameworks or not targets:
         raise ValueError("Empty NuGet restore graph")
@@ -91,11 +95,12 @@ def inventory(assets, scope, source_commit, rid=None):
                          "license": license_evidence(folders, package_id, version)}
 
     framework_report = {}
-    aliases = {}
+    # v4 uses the serialized framework key directly. Do not combine aliases
+    # that refer to the same effective framework: their dependencies may differ.
+    legacy_aliases = {}
     for name, info in sorted(frameworks.items()):
-        aliases[name] = name
-        if info.get("targetAlias"):
-            aliases[info["targetAlias"]] = name
+        if assets_version == 3 and info.get("targetAlias"):
+            legacy_aliases.setdefault(info["targetAlias"], []).append(name)
         declared = info.get("dependencies", {})
         downloads = []
         for download in sorted(info.get("downloadDependencies", []), key=lambda d: d["name"]):
@@ -110,6 +115,7 @@ def inventory(assets, scope, source_commit, rid=None):
                 entry["license"] = {"kind": "review", "reason": "download version not exact"}
             downloads.append(entry)
         framework_report[name] = {
+            "framework": info.get("framework", name),
             "direct_dependencies": sorted(declared),
             "framework_references": sorted(info.get("frameworkReferences", {})),
             "download_dependencies": downloads,
@@ -118,8 +124,14 @@ def inventory(assets, scope, source_commit, rid=None):
     target_report = {}
     for target, graph in sorted(targets.items()):
         framework = target.split("/", 1)[0]
-        framework_key = aliases.get(framework)
-        if framework_key is None:
+        framework_key = framework
+        if framework_key not in frameworks and assets_version == 3:
+            candidates = legacy_aliases.get(framework, [])
+            if len(candidates) == 1:
+                framework_key = candidates[0]
+            elif len(candidates) > 1:
+                raise ValueError(f"Ambiguous legacy target framework: {framework}")
+        if framework_key not in frameworks:
             raise ValueError(f"Unknown target framework: {framework}")
         direct = {name.casefold() for name in frameworks[framework_key].get("dependencies", {})}
         entries = []
@@ -134,6 +146,7 @@ def inventory(assets, scope, source_commit, rid=None):
 
     return {"schema_version": 1, "scope": scope, "source_commit": source_commit,
             "rid": rid, "inventory_type": "nuget-restore-inputs",
+            "nuget_assets_version": assets_version,
             "frameworks": framework_report, "targets": target_report,
             "packages": list(packages.values())}
 
