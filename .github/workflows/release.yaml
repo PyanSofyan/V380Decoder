@@ -10,6 +10,7 @@ on:
       - '.github/workflows/ffmpeg-build.yml'
       - 'scripts/**'
       - 'tests/release/**'
+      - 'tests/dependency_inventory/**'
       - 'V380Decoder.csproj'
       - 'Dockerfile'
   workflow_dispatch:
@@ -33,7 +34,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test release safeguards
-        run: python3 -m unittest discover -s tests/release -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -s tests/release -p 'test_*.py'
+          python3 -m unittest discover -s tests/dependency_inventory -p 'test_*.py'
       - name: Validate version, source commit and remote release state
         id: guard
         env:
@@ -121,6 +124,17 @@ jobs:
             -o ./output/${{ matrix.rid }}
         shell: bash
         
+      - name: Record restored portable dependencies
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          # Capture the RID-specific graph after publish, including self-contained runtime downloads.
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; else python_cmd=python3; fi
+          "$python_cmd" scripts/dependency_inventory.py --assets obj/project.assets.json \
+            --scope portable --rid "$RID" --source-commit "$SOURCE_COMMIT" \
+            --output "output/$RID/V380Decoder-dependencies.json"
+
       - name: Download bundled FFmpeg
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
