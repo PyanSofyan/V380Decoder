@@ -691,6 +691,12 @@ report-only while upstream package fixes are tracked; the NuGet high/critical
 policy blocks the build. Dependabot proposes weekly dependency and action
 updates; external GitHub Actions are pinned to full commit SHAs.
 
+CI also records the resolved NuGet graph and package license declarations,
+CycloneDX SBOMs for all three Docker platforms, and dependency inventories in
+all five portable release archives. See [Dependency inventory](docs/dependency-inventory.md)
+for artifact locations, scope and limitations. These reports do not establish
+license compliance or license the application itself.
+
 The PR workflow uses the same packaging steps as release builds, verifies both
 the archive and executable checksums, and smoke-tests the executable from the
 final archive on native x64 Linux and Windows runners. It never publishes a

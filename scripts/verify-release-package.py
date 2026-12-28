@@ -1,11 +1,14 @@
 """Verify final release artifacts, not just the intermediate FFmpeg binary."""
 import hashlib
+import json
 import pathlib
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
+
+from dependency_inventory import REPORT_NAME, verify_report
 
 rid, filename = sys.argv[1:]
 archive = pathlib.Path(filename)
@@ -28,7 +31,7 @@ required = [
     "V380Decoder" + suffix, "ffmpeg" + suffix, "FFmpeg.sha256",
     "LICENSE-FFmpeg.txt", "LICENSE-x264.txt", "FFmpeg-NOTICE.txt",
     "FFmpeg-LICENSE-details.md", "FFmpeg-build-info.txt",
-    "FFmpeg-toolchain-notices.txt",
+    "FFmpeg-toolchain-notices.txt", "V380Decoder-build-info.json", REPORT_NAME,
 ]
 with (zipfile.ZipFile(archive) if windows else tarfile.open(archive, "r:gz")) as bundle:
     if windows:
@@ -51,6 +54,8 @@ with (zipfile.ZipFile(archive) if windows else tarfile.open(archive, "r:gz")) as
     for name in required[3:]:
         assert read(name).strip(), f"Empty license/provenance file: {name}"
     assert b"ffmpeg-sources.tar.gz" in read("FFmpeg-NOTICE.txt")
+    build = json.loads(read("V380Decoder-build-info.json"))
+    verify_report(json.loads(read(REPORT_NAME)), rid, build["source_commit"])
     with tempfile.TemporaryDirectory() as work:
         root = pathlib.Path(work)
         # Extract the entire distribution: a .NET single-file publish can

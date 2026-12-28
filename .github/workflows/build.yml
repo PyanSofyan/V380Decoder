@@ -40,6 +40,20 @@ jobs:
           # Baseline: 323 tests passed on the pre-migration main branch.
           # The per-module MTP minimum excludes skipped tests.
           dotnet test --project tests/V380Decoder.Tests/V380Decoder.Tests.csproj --configuration Release --no-restore -- --minimum-expected-tests 323
+      - name: Test dependency inventory
+        run: python3 -m unittest discover -s tests/dependency_inventory -p 'test_*.py'
+      - name: Record actual restored NuGet dependencies and license evidence
+        run: |
+          python3 scripts/dependency_inventory.py --assets obj/project.assets.json \
+            --scope application --source-commit "$GITHUB_SHA" --output dependency-audit/application.json
+          python3 scripts/dependency_inventory.py --assets tests/V380Decoder.Tests/obj/project.assets.json \
+            --scope test --source-commit "$GITHUB_SHA" --output dependency-audit/test.json
+      - name: Upload NuGet dependency evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-dependency-inventory
+          path: dependency-audit/*.json
+          if-no-files-found: error
       - name: Audit production and test NuGet dependencies
         run: |
           dotnet list V380Decoder.sln package --include-transitive --vulnerable --format json > vulnerable.json
@@ -58,6 +72,31 @@ jobs:
           exit-code: '0'
           ignore-unfixed: false
 
+      - name: Generate Docker SBOM (linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          version: v0.77.0
+          skip-setup-trivy: 'true'
+          cache: 'false'
+          scan-type: image
+          image-ref: v380decoder:ci
+          format: cyclonedx
+          output: docker-sbom.cdx.json
+          exit-code: '0'
+      - name: Record actual native and .NET image dependencies
+        run: |
+          bash scripts/docker-dependency-evidence.sh v380decoder:ci linux/amd64 docker-evidence
+          python3 -c 'import json; d=json.load(open("docker-sbom.cdx.json")); assert d["bomFormat"] == "CycloneDX" and d["components"]'
+          mv docker-sbom.cdx.json docker-evidence/
+      - name: Upload Docker dependency evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-sbom-linux-amd64
+          path: docker-evidence/
+          if-no-files-found: error
+
   docker-platforms:
     name: Docker (${{ matrix.platform }})
     strategy:
@@ -66,8 +105,10 @@ jobs:
         include:
           - platform: linux/arm64
             runner: ubuntu-26.04-arm
+            artifact: linux-arm64
           - platform: linux/arm/v7
             runner: ubuntu-26.04
+            artifact: linux-arm-v7
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,6 +126,32 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: bash scripts/test-docker-image.sh v380decoder:ci "$PLATFORM"
+
+      - name: Generate Docker SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          version: v0.77.0
+          cache: 'false'
+          scan-type: image
+          image-ref: v380decoder:ci
+          format: cyclonedx
+          output: docker-sbom.cdx.json
+          exit-code: '0'
+      - name: Record actual native and .NET image dependencies
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          bash scripts/docker-dependency-evidence.sh v380decoder:ci "$PLATFORM" docker-evidence
+          python3 -c 'import json; d=json.load(open("docker-sbom.cdx.json")); assert d["bomFormat"] == "CycloneDX" and d["components"]'
+          mv docker-sbom.cdx.json docker-evidence/
+      - name: Upload Docker dependency evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-sbom-${{ matrix.artifact }}
+          path: docker-evidence/
+          if-no-files-found: error
 
   docker-recreate:
     runs-on: ubuntu-26.04
