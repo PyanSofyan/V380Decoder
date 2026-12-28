@@ -19,28 +19,38 @@ on:
       - 'Program.cs'
       - '.github/workflows/zabbix-template.yml'
   workflow_dispatch:
+  schedule:
+    - cron: "30 4 * * 1"
 
 permissions:
   contents: read
 
 jobs:
-  zabbix-7-4:
-    runs-on: ubuntu-latest
+  zabbix:
+    name: Zabbix ${{ matrix.zabbix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        zabbix: ["7.4", "8.0"]
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
+      ZABBIX_VERSION: ${{ matrix.zabbix }}
       COMPOSE_PROJECT_NAME: zabbix-template-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.12'
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.3'
       - name: Validate template and decoder schema
         run: |
-          python -m pip install PyYAML==6.0.3
+          python -m pip install -r tests/monitoring/requirements.txt
           python -m unittest discover -s tests/monitoring -v
-      - name: Start disposable Zabbix 7.4
-        run: docker compose -f tests/monitoring/compose.yml up -d
-      - name: Import, link and poll via Zabbix 7.4
+      - name: Start disposable Zabbix
+        run: docker compose -f tests/monitoring/compose.yml up -d --pull always
+      - name: Import, link and poll via Zabbix
         run: python tests/monitoring/integration.py
       - name: Show test service logs on failure
         if: failure()

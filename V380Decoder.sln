@@ -4,6 +4,8 @@ VisualStudioVersion = 17.5.2.0
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "V380Decoder", "V380Decoder.csproj", "{8B2F9BBB-1FDF-4BAA-6AEE-27EA9D81F1EA}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "V380Decoder.Tests", "tests\V380Decoder.Tests\V380Decoder.Tests.csproj", "{E8D88577-0BE3-4FAC-82CC-129ED4E83ECC}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -14,6 +16,10 @@ Global
 		{8B2F9BBB-1FDF-4BAA-6AEE-27EA9D81F1EA}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8B2F9BBB-1FDF-4BAA-6AEE-27EA9D81F1EA}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{8B2F9BBB-1FDF-4BAA-6AEE-27EA9D81F1EA}.Release|Any CPU.Build.0 = Release|Any CPU
+		{E8D88577-0BE3-4FAC-82CC-129ED4E83ECC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{E8D88577-0BE3-4FAC-82CC-129ED4E83ECC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{E8D88577-0BE3-4FAC-82CC-129ED4E83ECC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{E8D88577-0BE3-4FAC-82CC-129ED4E83ECC}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

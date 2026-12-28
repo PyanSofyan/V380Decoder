@@ -90,6 +90,16 @@ class FakeDocker:
         self.actions.append(("connect", key))
 
 
+class BuildTests(unittest.TestCase):
+    def test_build_pulls_fresh_base_images(self):
+        self.assertEqual(r.build_args(Path("image-id")),
+                         ("build", "--pull", "--iidfile", "image-id", "."))
+
+    def test_refresh_dependencies_also_bypasses_cache(self):
+        self.assertEqual(r.build_args(Path("image-id"), True),
+                         ("build", "--pull", "--no-cache", "--iidfile", "image-id", "."))
+
+
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.original = container()

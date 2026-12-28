@@ -477,9 +477,13 @@ def main():
     modes.add_argument("--apply", action="store_true", help="Build and replace containers")
     parser.add_argument("--remove-backups", action="store_true",
                         help="Remove stopped originals after successful startup checks")
+    parser.add_argument("--refresh-dependencies", action="store_true",
+                        help="Also bypass cached build layers to refresh packages")
     args = parser.parse_args()
     if args.remove_backups and not args.apply:
         parser.error("--remove-backups requires --apply")
+    if args.refresh_dependencies and not args.apply:
+        parser.error("--refresh-dependencies requires --apply")
     reference = os.environ.get("V380_REFERENCE")
     if not reference:
         raise RecreateError("Set V380_REFERENCE to a container name or ID")
@@ -525,17 +529,24 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RecreateError("Another recreation is in progress on this Docker socket") from None
-        apply(api, git, docker, old, originals, reference, tag, seconds, args.remove_backups)
+        apply(api, git, docker, old, originals, reference, tag, seconds, args.remove_backups,
+              refresh_dependencies=args.refresh_dependencies)
 
 
-def apply(api, git, docker, old, originals, reference, tag, seconds, remove_backups):
+def build_args(iid, refresh_dependencies=False):
+    return ("build", "--pull", *(("--no-cache",) if refresh_dependencies else ()),
+            "--iidfile", str(iid), ".")
+
+
+def apply(api, git, docker, old, originals, reference, tag, seconds, remove_backups,
+          refresh_dependencies=False):
     current_old, current = snapshot(api, reference)
     require_same_snapshot(old, originals, current_old, current)
     update_source(git)
     with tempfile.TemporaryDirectory(prefix="v380-build-") as tmp:
         iid = Path(tmp) / "image-id"
         print("Building new image (tag left untouched until successful replacement)...", flush=True)
-        docker("build", "--iidfile", str(iid), ".")
+        docker(*build_args(iid, refresh_dependencies))
         new = iid.read_text().strip()
     if not ID.fullmatch(new) or api.image(new)["Id"] != new:
         raise RecreateError("Build did not return a local immutable image ID")

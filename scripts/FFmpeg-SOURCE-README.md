@@ -1,12 +1,14 @@
 # Rebuilding the bundled FFmpeg binary
 
 This archive contains the complete FFmpeg and x264 upstream source trees used
-by the release's FFmpeg build, and the build script and workflow. FFmpeg is
+by the Docker and release FFmpeg builds, and the build script, Dockerfile and workflow. FFmpeg is
 distributed with libx264 under GPL-2.0-or-later. See the included source license
 and copyright files. You may modify and rebuild these components independently
 of V380Decoder.
 
-Use Ubuntu 22.04 as in the release build. Install build tools:
+Use Ubuntu 22.04 as in the native build container on Ubuntu 26.04 CI.
+Keeping this compiler environment preserves the portable Linux glibc ABI.
+Install build tools:
 
 ```sh
 sudo apt-get update

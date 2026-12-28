@@ -1,5 +1,6 @@
-"""Import and poll the template with the real Zabbix 7.4 server and API."""
+"""Import and poll the template with the real Zabbix server and API."""
 import json
+import os
 import time
 import urllib.request
 
@@ -59,7 +60,8 @@ def items(host_id):
 def main():
     global token
     version = wait_for("Zabbix API", lambda: api("apiinfo.version", []))
-    assert version.startswith("7.4."), version
+    expected_version = os.environ.get("ZABBIX_VERSION", "7.4")
+    assert version.startswith(expected_version + "."), version
     token = wait_for("authenticated Zabbix API", lambda: api("user.login", {
         "username": "Admin", "password": "zabbix"}))
     print(f"Testing Zabbix {version}", flush=True)
