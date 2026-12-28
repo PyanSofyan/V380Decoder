@@ -695,3 +695,25 @@ The PR workflow uses the same packaging steps as release builds, verifies both
 the archive and executable checksums, and smoke-tests the executable from the
 final archive on native x64 Linux and Windows runners. It never publishes a
 release for a pull request.
+
+#### Publishing a new release
+
+Use the Release workflow on `main` with an unused version (for example,
+`v1.1.0`), or push a new version tag at the intended commit. A manual run on
+a matching existing **unpublished** tag is also allowed. The workflow rejects
+an existing release (including a draft) or a tag that points at a different
+commit, before building and again immediately before publication. A missing
+manual tag is created only after the package checks succeed, at the exact
+build commit. The workflow never moves tags or replaces release assets.
+
+Each platform archive contains `V380Decoder-build-info.json` with its exact
+source commit, release tag, runtime identifier, workflow run ID and native
+source pins. The release includes `release-manifest.json` and its SHA-256
+checksum, recording the five platform archives and corresponding FFmpeg source
+archive. PR packages have no release tag and cannot be published by CI.
+
+If publication fails after reserving a tag, rerun the same commit with that
+unpublished tag. If a release or draft already exists, review it manually;
+CI deliberately does not overwrite or resume it. Use a new version for a new
+commit. Repository tag/release protection is recommended to prevent changes
+by other writers outside this workflow.
