@@ -35,7 +35,7 @@ RUN set -eux; \
     case "$TARGETARCH" in amd64) rid=linux-x64 ;; arm64) rid=linux-arm64 ;; arm) rid=linux-arm ;; *) exit 1 ;; esac; \
     dotnet publish V380Decoder.csproj -c Release -r "$rid" --self-contained false --no-restore -o /app
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-resolute
+FROM mcr.microsoft.com/dotnet/aspnet:11.0-resolute
 WORKDIR /app
 COPY --from=build /app .
 COPY --from=ffmpeg-build /out/ /app/
