@@ -195,6 +195,14 @@ Download Latest [Release](https://github.com/PyanSofyan/V380decoder/releases/lat
 rtsp://192.168.1.3:8554/live
 ```
 
+Each playing RTSP client has an independent bounded media queue and sender.
+A slow or disconnected TCP/UDP client cannot block camera reception, another
+subscriber, or the shared H.264 compatibility encoder. A backlog over 64
+complete video/audio frames or 32 MiB of queued payload (plus one in-flight
+frame) closes only that session; clients can reconnect normally. Frames are
+not silently dropped from a predictive video stream. Socket send timeouts
+remain three seconds. No additional CLI flags are required.
+
 **Access snapshot:**
 ```
 http://192.168.1.3:8080/snapshot
