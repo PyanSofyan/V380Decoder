@@ -24,8 +24,12 @@ namespace V380Decoder.src
         private int closed;
         private readonly DigestAuthentication digest = new();
         private volatile UdpTransport videoUdp, audioUdp;
-        internal volatile bool CompatibilityVideo;
-        internal volatile bool VideoRequested;
+        private volatile RtspVideoRoute route;
+        private volatile RtspVideoSelection videoSelection;
+        private volatile bool videoRequested;
+        private bool routePinned, videoNegotiated;
+        internal bool WantsConversion => alive && videoRequested && videoSelection == RtspVideoSelection.ConvertedH264;
+        internal bool WantsNativeJpeg => alive && videoRequested && videoSelection == RtspVideoSelection.Jpeg;
 
         // interleaved channels negotiated in SETUP
         private byte videoCh = 0, audioCh = 2;
@@ -41,7 +45,7 @@ namespace V380Decoder.src
         {
             bool active = alive && playing && !mediaQueue.Stopped;
             bool video = active && videoSetup, audio = active && audioSetup;
-            return (active, active && CompatibilityVideo, video, audio,
+            return (active, active && route == RtspVideoRoute.H264, video, audio,
                 (video && videoUdp != null) || (audio && audioUdp != null));
         }
 
@@ -58,6 +62,17 @@ namespace V380Decoder.src
         {
             readThread = new Thread(ReadLoop) { IsBackground = true, Name = $"rtsp-{id}" };
             readThread.Start();
+        }
+
+        // A producer can invalidate a negotiated format without waiting for
+        // a slow network write or taking mediaState. Close() is idempotent.
+        internal void InvalidateVideo()
+        {
+            if (!alive) return;
+            alive = false;
+            playing = false;
+            mediaQueue.Stop();
+            ThreadPool.QueueUserWorkItem(_ => Close());
         }
 
         public void Close()
@@ -179,11 +194,15 @@ namespace V380Decoder.src
 
             if (method is "DESCRIBE" or "SETUP")
             {
-                bool compatible = Uri.TryCreate(url, UriKind.Absolute, out var target) &&
-                    target.AbsolutePath.Split('/').Contains("h264");
-                if ((videoSetup || audioSetup) && CompatibilityVideo != compatible)
+                string[] parts = Uri.TryCreate(url, UriKind.Absolute, out var target)
+                    ? target.AbsolutePath.Split('/') : [];
+                bool h264 = parts.Contains("h264"), jpeg = parts.Contains("mjpeg");
+                if (h264 && jpeg)
+                { Send($"RTSP/1.0 400 Bad Request\r\nCSeq: {cseq}\r\n\r\n"); return; }
+                var requested = h264 ? RtspVideoRoute.H264 : jpeg ? RtspVideoRoute.Mjpeg : RtspVideoRoute.Auto;
+                if (routePinned && route != requested)
                 { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
-                CompatibilityVideo = compatible;
+                route = requested;
             }
 
             switch (method)
@@ -197,8 +216,7 @@ namespace V380Decoder.src
                         string sdp;
                         bool sub = Uri.TryCreate(url, UriKind.Absolute, out var describeUri) &&
                             describeUri.AbsolutePath.TrimEnd('/').EndsWith("/sub", StringComparison.Ordinal);
-                        VideoRequested = true;
-                        try { sdp = server.Describe(CompatibilityVideo, sub); }
+                        try { sdp = NegotiateVideo(sub); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         {
                             Console.Error.WriteLine($"[RTSP#{id}] Video stream unavailable: {ex.Message}");
@@ -234,6 +252,7 @@ namespace V380Decoder.src
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
                             if (isAudio) { audioUdp?.Dispose(); audioUdp = null; audioCh = ch; audioSetup = true; }
                             else { videoUdp?.Dispose(); videoUdp = null; videoCh = ch; videoSetup = true; }
+                            routePinned = true;
                             Reply(cseq, $"Transport: RTP/AVP/TCP;unicast;interleaved={ch}-{ch + 1}", "Session: 1");
                         }
                         else
@@ -246,6 +265,7 @@ namespace V380Decoder.src
                             var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port);
                             if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioSetup = true; }
                             else { videoUdp?.Dispose(); videoUdp = udp; videoSetup = true; }
+                            routePinned = true;
                             Reply(cseq, $"Transport: RTP/AVP;unicast;client_port={port}-{rtcpPort};server_port={udp.RtpPort}-{udp.RtcpPort}", "Session: 1");
                         }
                         break;
@@ -256,10 +276,9 @@ namespace V380Decoder.src
                     { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     if (!audioSetup && !videoSetup)
                     { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
-                    if (videoSetup && server.RequiresH264Conversion(CompatibilityVideo))
+                    if (videoSetup && (!videoNegotiated || WantsConversion || WantsNativeJpeg))
                     {
-                        VideoRequested = true;
-                        try { server.Describe(CompatibilityVideo); }
+                        try { NegotiateVideo(false); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     }
@@ -298,6 +317,29 @@ namespace V380Decoder.src
             }
         }
 
+        private string NegotiateVideo(bool sub)
+        {
+            var previous = videoSelection;
+            bool requested = videoRequested;
+            try
+            {
+                string sdp = server.Describe(route, sub, videoNegotiated ? videoSelection : null, selected =>
+                {
+                    videoSelection = selected;
+                    videoRequested = true;
+                });
+                videoNegotiated = routePinned = true;
+                return sdp;
+            }
+            catch
+            {
+                videoSelection = previous;
+                videoRequested = requested;
+                server.ReleaseUnusedCompatibility();
+                throw;
+            }
+        }
+
         private static string WithoutUserInfo(string url)
         {
             if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.UserInfo.Length != 0)
@@ -329,10 +371,24 @@ namespace V380Decoder.src
         // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
-            if (!alive || !playing || !videoSetup || f == null || f.Codec == VideoCodec.Mjpeg) return;
+            if (!alive || !playing || !videoSetup || f == null) return;
+            if (f.Codec == VideoCodec.Mjpeg)
+            {
+                if (!WantsNativeJpeg || f.JpegRtp == null) return;
+            }
+            else if (WantsNativeJpeg || (WantsConversion && f.Codec != VideoCodec.H264) ||
+                (videoRequested && videoSelection == RtspVideoSelection.H264 && f.Codec != VideoCodec.H264) ||
+                (videoRequested && videoSelection == RtspVideoSelection.H265 && f.Codec != VideoCodec.H265)) return;
             // Camera timestamps can repeat or jump backwards (firmware v32).
             uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
             mediaQueue.TryEnqueue(f, video: true, duration: tick);
+        }
+
+        internal void SkipJpegFrame(FrameData f)
+        {
+            if (!alive || !playing || !videoSetup || !WantsNativeJpeg) return;
+            uint duration = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
+            mediaQueue.SkipVideo(duration);
         }
 
         public void PushAudio(FrameData f)
@@ -388,6 +444,13 @@ namespace V380Decoder.src
         // ── RTP video (Annex-B H.264/H.265 → RTP) ──────────
         private void WriteVideo(FrameData f, uint rts)
         {
+            if (f.Codec == VideoCodec.Mjpeg)
+            {
+                f.JpegRtp?.Packetize(f.Payload, (payload, last) =>
+                    SendRtp(videoCh, RtpJpeg.PayloadType, videoSeq++, rts, videoSsrc,
+                        payload, 0, payload.Length, marker: last));
+                return;
+            }
             var nals = new List<byte[]>();
             RtspServer.ParseNals(f.Payload, f.Codec, (_, nal) => nals.Add(nal));
 

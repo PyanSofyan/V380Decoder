@@ -31,10 +31,32 @@ namespace V380Decoder.src
         private FrameData lastKeyframe;
         private VideoStreamInfo videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
         internal bool QualityVideoPending { get { lock (sdpLock) return waitingForQualityVideo; } }
-        internal bool RequiresH264Conversion(bool compatible)
+        private bool jpegRtpAvailable;
+        private int incompatibleJpegFrames;
+        internal bool CompatibilityEncoderActive { get { lock (compatibilityLock) return compatibility != null && !compatibility.Completion.IsCompleted; } }
+
+        // Called with sdpLock held. Explicit MJPEG never silently changes codec.
+        private RtspVideoSelection SelectVideo(RtspVideoRoute route)
         {
-            lock (sdpLock) return cachedCodec == VideoCodec.Mjpeg || (compatible && cachedCodec == VideoCodec.H265);
+            if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
+            if (route == RtspVideoRoute.Mjpeg)
+            {
+                if (!codecKnown || cachedCodec != VideoCodec.Mjpeg || !jpegRtpAvailable)
+                    throw new IOException("Native RFC 2435 JPEG is unavailable");
+                return RtspVideoSelection.Jpeg;
+            }
+            if (codecKnown && cachedCodec == VideoCodec.Mjpeg)
+                return route == RtspVideoRoute.Auto && jpegRtpAvailable
+                    ? RtspVideoSelection.Jpeg : RtspVideoSelection.ConvertedH264;
+            if (route == RtspVideoRoute.H264)
+            {
+                if (!codecKnown) throw new IOException("Camera video is not ready");
+                if (cachedCodec == VideoCodec.H265) return RtspVideoSelection.ConvertedH264;
+            }
+            return !codecKnown ? RtspVideoSelection.AnnexB :
+                cachedCodec == VideoCodec.H265 ? RtspVideoSelection.H265 : RtspVideoSelection.H264;
         }
+
         internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
 
         public RtspAudioCodec AudioCodec { get; }
@@ -95,7 +117,7 @@ namespace V380Decoder.src
                     {
                         sessions.TryRemove(id, out _);
                         lock (compatibilityLock)
-                            if (!sessions.Values.Any(s => s.VideoRequested && RequiresH264Conversion(s.CompatibilityVideo))) StopCompatibility();
+                            if (!sessions.Values.Any(s => s.WantsConversion)) StopCompatibility();
                     };
                     s.Start();
                 }
@@ -113,6 +135,8 @@ namespace V380Decoder.src
                     lastKeyframe = null;
                     codecKnown = false;
                     cachedCodec = VideoCodec.H264;
+                    jpegRtpAvailable = false;
+                    incompatibleJpegFrames = 0;
                     waitingForQualityVideo = true;
                     videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
                 }
@@ -125,31 +149,61 @@ namespace V380Decoder.src
         // Called from main receive loop for every complete video frame
         public void PushVideo(FrameData f)
         {
+            if (f.Codec == VideoCodec.Mjpeg)
+                RtpJpeg.TryParse(f.Payload, out f.JpegRtp);
             RtspSession[] renegotiate = null;
+            bool pending;
             lock (compatibilityLock)
             {
-                bool jpegTransition;
+                bool codecTransition;
                 lock (sdpLock)
-                    jpegTransition = (cachedCodec != f.Codec &&
-                        (cachedCodec == VideoCodec.Mjpeg || f.Codec == VideoCodec.Mjpeg)) ||
+                    codecTransition = (cachedCodec != f.Codec &&
+                        (codecKnown || f.Codec == VideoCodec.Mjpeg)) ||
                         (cachedCodec == VideoCodec.Mjpeg && f.Codec == VideoCodec.Mjpeg &&
                         (videoInfo.Width != f.Width || videoInfo.Height != f.Height));
-                if (jpegTransition) { renegotiate = sessions.Values.ToArray(); StopCompatibility(); }
+                if (codecTransition)
+                {
+                    renegotiate = sessions.Values.ToArray();
+                    foreach (var s in renegotiate) s.InvalidateVideo();
+                    StopCompatibility();
+                }
+
                 CacheParameterSets(f);
-                lock (sdpLock) if (waitingForQualityVideo) return;
-                if (f.Codec == VideoCodec.Mjpeg) compatibility?.Push(f);
-                else if (f.Codec == VideoCodec.H265) compatibility?.Push(WithParameterSets(f));
+                lock (sdpLock)
+                {
+                    pending = waitingForQualityVideo;
+                    // Isolated unsupported JPEGs do not change an established
+                    // session. If the camera persistently changes to an
+                    // unrepresentable variant, only native JPEG clients must
+                    // renegotiate. New /live clients then get H264 fallback.
+                    if (f.Codec == VideoCodec.Mjpeg && incompatibleJpegFrames == 3)
+                    {
+                        foreach (var s in sessions.Values.Where(s => s.WantsNativeJpeg)) s.InvalidateVideo();
+                    }
+                }
+                if (!pending)
+                {
+                    if (f.Codec == VideoCodec.Mjpeg) compatibility?.Push(f);
+                    else if (f.Codec == VideoCodec.H265) compatibility?.Push(WithParameterSets(f));
+                }
             }
-            // Never send JPEG bytes on an existing Annex-B RTP session, or
-            // H.265 on a session negotiated as converted H.264. Require fresh SDP.
-            if (renegotiate != null)
+
+            // Invalidate sessions before publishing any differently formatted
+            // data; closing the socket/UDP cleanup happen off the camera loop.
+            if (renegotiate != null) return;
+            if (pending) return;
+            foreach (var s in sessions.Values)
             {
-                foreach (var s in renegotiate) s.Close();
-                return;
+                if (f.Codec == VideoCodec.Mjpeg)
+                {
+                    if (s.WantsNativeJpeg)
+                    {
+                        if (f.JpegRtp != null) s.PushVideo(f);
+                        else s.SkipJpegFrame(f);
+                    }
+                }
+                else if (!s.WantsConversion && !s.WantsNativeJpeg) s.PushVideo(f);
             }
-            if (f.Codec != VideoCodec.Mjpeg)
-                foreach (var s in sessions.Values)
-                    if (!s.CompatibilityVideo || f.Codec == VideoCodec.H264) s.PushVideo(f);
         }
 
         // Called from main receive loop for every complete audio frame
@@ -172,11 +226,15 @@ namespace V380Decoder.src
                     cachedSps = null;
                     cachedPps = null;
                     lastKeyframe = null;
+                    jpegRtpAvailable = false;
+                    incompatibleJpegFrames = 0;
                     Console.Error.WriteLine($"[RTSP] video codec={cachedCodec}");
                 }
 
                 if (frame.Codec == VideoCodec.Mjpeg)
                 {
+                    jpegRtpAvailable = frame.JpegRtp != null;
+                    incompatibleJpegFrames = jpegRtpAvailable ? 0 : Math.Min(incompatibleJpegFrames + 1, 4);
                     videoInfo = new(frame.Codec, frame.Width, frame.Height,
                         frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
                     lastKeyframe = frame;
@@ -222,32 +280,42 @@ namespace V380Decoder.src
             }
         }
 
-        internal string Describe(bool compatible, bool sub = false)
+        internal string Describe(bool compatible, bool sub = false) =>
+            Describe(compatible ? RtspVideoRoute.H264 : RtspVideoRoute.Auto, sub, null, _ => { });
+
+        internal string Describe(RtspVideoRoute route, bool sub, RtspVideoSelection? expected,
+            Action<RtspVideoSelection> selected)
         {
             H264CompatibilityStream encoder;
             RtspServer description;
             lock (compatibilityLock)
             {
                 VideoStreamInfo info;
+                RtspVideoSelection selection;
                 lock (sdpLock)
                 {
-                    if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
                     info = videoInfo;
+                    selection = SelectVideo(route);
+                    if (expected == RtspVideoSelection.ConvertedH264 && cachedCodec == VideoCodec.Mjpeg &&
+                        route != RtspVideoRoute.Mjpeg) selection = RtspVideoSelection.ConvertedH264;
+                    if (expected.HasValue && expected.Value != selection &&
+                        !(expected == RtspVideoSelection.AnnexB && (selection is RtspVideoSelection.H264 or RtspVideoSelection.H265)))
+                        throw new IOException("Video format changed; a new RTSP session is required");
+                    selected(selection);
+                    if (selection != RtspVideoSelection.ConvertedH264) return BuildSdp(sub);
                 }
-                if (!compatible && info.Codec != VideoCodec.Mjpeg) return BuildSdp(sub);
-                if (!info.Known) throw new IOException("Camera video is not ready");
-                if (info.Codec == VideoCodec.H264) return BuildSdp(sub);
+
                 if (compatibility == null || compatibility.Completion.IsCompleted)
                 {
                     StopCompatibility();
-                    compatibilitySdp = new RtspServer(0, false, "", "", AudioCodec, cameraName);
-                    var cache = compatibilitySdp;
+                    var cache = new RtspServer(0, false, "", "", AudioCodec, cameraName);
+                    Volatile.Write(ref compatibilitySdp, cache);
                     compatibility = new H264CompatibilityStream(info, frame =>
                     {
-                        if (!ReferenceEquals(compatibilitySdp, cache)) return;
+                        if (!ReferenceEquals(Volatile.Read(ref compatibilitySdp), cache)) return;
                         cache.CacheParameterSets(frame);
                         foreach (var session in sessions.Values)
-                            if (info.Codec == VideoCodec.Mjpeg || session.CompatibilityVideo) session.PushVideo(frame);
+                            if (session.WantsConversion) session.PushVideo(frame);
                     });
                     FrameData key;
                     lock (sdpLock) key = lastKeyframe;
@@ -257,14 +325,22 @@ namespace V380Decoder.src
                 description = compatibilitySdp;
             }
             encoder.Ready.WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
+            if (!ReferenceEquals(Volatile.Read(ref compatibilitySdp), description))
+                throw new IOException("Video format changed during RTSP negotiation");
             return description.BuildSdp(sub);
+        }
+
+        internal void ReleaseUnusedCompatibility()
+        {
+            lock (compatibilityLock)
+                if (!sessions.Values.Any(s => s.WantsConversion)) StopCompatibility();
         }
 
         private void StopCompatibility()
         {
+            Volatile.Write(ref compatibilitySdp, null);
             compatibility?.Dispose();
             compatibility = null;
-            compatibilitySdp = null;
         }
 
         // Walk Annex-B start codes, call cb(nalType, nalBytes) for each NAL.
@@ -289,7 +365,11 @@ namespace V380Decoder.src
                         "a=rtpmap:97 H265/90000\r\n";
                 }
                 else if (cachedCodec == VideoCodec.Mjpeg)
-                    throw new IOException("MJPEG must be converted to H.264 before RTSP negotiation");
+                {
+                    if (!jpegRtpAvailable) throw new IOException("Native RFC 2435 JPEG is unavailable");
+                    videoDescription = "m=video 0 RTP/AVP 26\r\n" +
+                        "a=rtpmap:26 JPEG/90000\r\n";
+                }
                 else if (cachedCodec == VideoCodec.H265)
                 {
                     string fmtp = "";
