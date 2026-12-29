@@ -3,13 +3,12 @@ using System.Threading.Channels;
 
 namespace V380Decoder.src;
 
-// One on-demand encoder shared by Media1 viewers; never blocks camera reception.
+// One on-demand encoder shared by RTSP viewers that need conversion; never blocks camera reception.
 internal sealed class H264CompatibilityStream : IDisposable
 {
     private readonly Process process;
     private readonly CancellationTokenSource stop = new();
-    private readonly Channel<byte[]> frames = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(30)
-    { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
+    private readonly Channel<byte[]> frames;
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool awaitingKeyframe = true;
     private int disposed;
@@ -28,18 +27,22 @@ internal sealed class H264CompatibilityStream : IDisposable
     {
         Info = OutputInfo(input);
         var installation = FFmpegResolver.Current;
-        if (installation?.H264Compatibility != true) throw new IOException("FFmpeg with HEVC decoder and libx264 is required for H.264 compatibility");
+        bool jpeg = input.Codec == VideoCodec.Mjpeg;
+        frames = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(jpeg ? 2 : 30)
+        { FullMode = jpeg ? BoundedChannelFullMode.DropOldest : BoundedChannelFullMode.Wait, SingleReader = true });
+        if (jpeg ? installation?.MjpegCompatibility != true : installation?.H264Compatibility != true)
+            throw new IOException($"FFmpeg with {input.Codec} decoder and libx264 is required for H.264 compatibility");
         var start = new ProcessStartInfo(installation.Path)
         { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         string[] args = ["-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
-            "-threads", "1", "-f", "hevc", "-r", input.FrameRate.ToString(), "-i", "pipe:0", "-an",
+            "-threads", "1", "-f", jpeg ? "mjpeg" : "hevc", "-r", input.FrameRate.ToString(), "-i", "pipe:0", "-an",
             "-vf", $"scale={Info.Width}:{Info.Height}", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
             "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-b:v", "2048k",
             "-maxrate", "2048k", "-bufsize", "2048k", "-g", (input.FrameRate * 2).ToString(),
             "-x264-params", "aud=1:repeat-headers=1", "-flush_packets", "1", "-f", "h264", "pipe:1"];
         foreach (string arg in args) start.ArgumentList.Add(arg);
         process = Process.Start(start) ?? throw new IOException("Unable to start FFmpeg H.264 encoder");
-        Console.Error.WriteLine($"[RTSP] Media1 HEVC -> H264 encoder started {Info.Width}x{Info.Height}/{Info.FrameRate}");
+        Console.Error.WriteLine($"[RTSP] {input.Codec} -> H264 encoder started {Info.Width}x{Info.Height}/{Info.FrameRate}");
         Completion = Run(output);
     }
 

@@ -78,7 +78,8 @@ internal static class OnvifMedia
     {
         bool media2 = request.Namespace == OnvifSoap.Media2;
         if (!media2 && request.Namespace != OnvifSoap.Media1) return null;
-        bool compatibility = !media2 && info.Codec == VideoCodec.H265;
+        bool jpeg = info.Codec == VideoCodec.Mjpeg;
+        bool compatibility = jpeg || (!media2 && info.Codec == VideoCodec.H265);
         if (compatibility) info = H264CompatibilityStream.OutputInfo(info);
         XNamespace ns = media2 ? OnvifSoap.Media2 : OnvifSoap.Media1;
         string action = request.Action;
@@ -88,7 +89,7 @@ internal static class OnvifMedia
             "GetProfiles" or "GetProfile" or "GetStreamUri" or
             "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
             "GetVideoEncoderConfigurationOptions" or "GetCompatibleVideoEncoderConfigurations")
-            return OnvifSoap.Fault("ActionNotSupported", "FFmpeg with libx264 is required; use Media2 for native HEVC");
+            return OnvifSoap.Fault("ActionNotSupported", jpeg ? "FFmpeg with MJPEG decoder and libx264 is required for RTSP" : "FFmpeg with libx264 is required; use Media2 for native HEVC");
         string Reply(params object[] fields) => OnvifSoap.Envelope(new XElement(ns + (action + "Response"), fields));
 
         // Never search the SOAP body with regex or rewrite serialized XML.

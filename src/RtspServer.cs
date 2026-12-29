@@ -31,6 +31,10 @@ namespace V380Decoder.src
         private FrameData lastKeyframe;
         private VideoStreamInfo videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
         internal bool QualityVideoPending { get { lock (sdpLock) return waitingForQualityVideo; } }
+        internal bool RequiresH264Conversion(bool compatible)
+        {
+            lock (sdpLock) return cachedCodec == VideoCodec.Mjpeg || (compatible && cachedCodec == VideoCodec.H265);
+        }
         internal int BoundPort => ((IPEndPoint)listener.LocalEndpoint).Port;
 
         public RtspAudioCodec AudioCodec { get; }
@@ -91,7 +95,7 @@ namespace V380Decoder.src
                     {
                         sessions.TryRemove(id, out _);
                         lock (compatibilityLock)
-                            if (!sessions.Values.Any(s => s.CompatibilityVideo)) StopCompatibility();
+                            if (!sessions.Values.Any(s => s.VideoRequested && RequiresH264Conversion(s.CompatibilityVideo))) StopCompatibility();
                     };
                     s.Start();
                 }
@@ -108,6 +112,7 @@ namespace V380Decoder.src
                     cachedVps = cachedSps = cachedPps = null;
                     lastKeyframe = null;
                     codecKnown = false;
+                    cachedCodec = VideoCodec.H264;
                     waitingForQualityVideo = true;
                     videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
                 }
@@ -120,12 +125,31 @@ namespace V380Decoder.src
         // Called from main receive loop for every complete video frame
         public void PushVideo(FrameData f)
         {
-            CacheParameterSets(f);
-            lock (sdpLock) if (waitingForQualityVideo) return;
-            foreach (var s in sessions.Values)
-                if (!s.CompatibilityVideo || f.Codec == VideoCodec.H264) s.PushVideo(f);
+            RtspSession[] renegotiate = null;
             lock (compatibilityLock)
-                if (f.Codec == VideoCodec.H265) compatibility?.Push(WithParameterSets(f));
+            {
+                bool jpegTransition;
+                lock (sdpLock)
+                    jpegTransition = (cachedCodec != f.Codec &&
+                        (cachedCodec == VideoCodec.Mjpeg || f.Codec == VideoCodec.Mjpeg)) ||
+                        (cachedCodec == VideoCodec.Mjpeg && f.Codec == VideoCodec.Mjpeg &&
+                        (videoInfo.Width != f.Width || videoInfo.Height != f.Height));
+                if (jpegTransition) { renegotiate = sessions.Values.ToArray(); StopCompatibility(); }
+                CacheParameterSets(f);
+                lock (sdpLock) if (waitingForQualityVideo) return;
+                if (f.Codec == VideoCodec.Mjpeg) compatibility?.Push(f);
+                else if (f.Codec == VideoCodec.H265) compatibility?.Push(WithParameterSets(f));
+            }
+            // Never send JPEG bytes on an existing Annex-B RTP session, or
+            // H.265 on a session negotiated as converted H.264. Require fresh SDP.
+            if (renegotiate != null)
+            {
+                foreach (var s in renegotiate) s.Close();
+                return;
+            }
+            if (f.Codec != VideoCodec.Mjpeg)
+                foreach (var s in sessions.Values)
+                    if (!s.CompatibilityVideo || f.Codec == VideoCodec.H264) s.PushVideo(f);
         }
 
         // Called from main receive loop for every complete audio frame
@@ -149,6 +173,15 @@ namespace V380Decoder.src
                     cachedPps = null;
                     lastKeyframe = null;
                     Console.Error.WriteLine($"[RTSP] video codec={cachedCodec}");
+                }
+
+                if (frame.Codec == VideoCodec.Mjpeg)
+                {
+                    videoInfo = new(frame.Codec, frame.Width, frame.Height,
+                        frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
+                    lastKeyframe = frame;
+                    waitingForQualityVideo = false;
+                    return;
                 }
 
                 ParseNals(frame.Payload, frame.Codec, (nalType, nal) =>
@@ -178,7 +211,7 @@ namespace V380Decoder.src
 
         private FrameData WithParameterSets(FrameData frame)
         {
-            if (!frame.IsKeyframe) return frame;
+            if (!frame.IsKeyframe || frame.Codec == VideoCodec.Mjpeg) return frame;
             lock (sdpLock)
             {
                 using var payload = new MemoryStream();
@@ -191,14 +224,6 @@ namespace V380Decoder.src
 
         internal string Describe(bool compatible, bool sub = false)
         {
-            if (!compatible)
-            {
-                lock (sdpLock)
-                {
-                    if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
-                    return BuildSdp(sub);
-                }
-            }
             H264CompatibilityStream encoder;
             RtspServer description;
             lock (compatibilityLock)
@@ -209,6 +234,7 @@ namespace V380Decoder.src
                     if (waitingForQualityVideo) throw new IOException("Camera quality change is pending");
                     info = videoInfo;
                 }
+                if (!compatible && info.Codec != VideoCodec.Mjpeg) return BuildSdp(sub);
                 if (!info.Known) throw new IOException("Camera video is not ready");
                 if (info.Codec == VideoCodec.H264) return BuildSdp(sub);
                 if (compatibility == null || compatibility.Completion.IsCompleted)
@@ -221,7 +247,7 @@ namespace V380Decoder.src
                         if (!ReferenceEquals(compatibilitySdp, cache)) return;
                         cache.CacheParameterSets(frame);
                         foreach (var session in sessions.Values)
-                            if (session.CompatibilityVideo) session.PushVideo(frame);
+                            if (info.Codec == VideoCodec.Mjpeg || session.CompatibilityVideo) session.PushVideo(frame);
                     });
                     FrameData key;
                     lock (sdpLock) key = lastKeyframe;
@@ -262,6 +288,8 @@ namespace V380Decoder.src
                         "a=rtpmap:96 H264/90000\r\n" +
                         "a=rtpmap:97 H265/90000\r\n";
                 }
+                else if (cachedCodec == VideoCodec.Mjpeg)
+                    throw new IOException("MJPEG must be converted to H.264 before RTSP negotiation");
                 else if (cachedCodec == VideoCodec.H265)
                 {
                     string fmtp = "";

@@ -25,6 +25,7 @@ namespace V380Decoder.src
         private readonly DigestAuthentication digest = new();
         private volatile UdpTransport videoUdp, audioUdp;
         internal volatile bool CompatibilityVideo;
+        internal volatile bool VideoRequested;
 
         // interleaved channels negotiated in SETUP
         private byte videoCh = 0, audioCh = 2;
@@ -196,6 +197,7 @@ namespace V380Decoder.src
                         string sdp;
                         bool sub = Uri.TryCreate(url, UriKind.Absolute, out var describeUri) &&
                             describeUri.AbsolutePath.TrimEnd('/').EndsWith("/sub", StringComparison.Ordinal);
+                        VideoRequested = true;
                         try { sdp = server.Describe(CompatibilityVideo, sub); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         {
@@ -254,9 +256,10 @@ namespace V380Decoder.src
                     { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     if (!audioSetup && !videoSetup)
                     { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
-                    if (CompatibilityVideo && videoSetup)
+                    if (videoSetup && server.RequiresH264Conversion(CompatibilityVideo))
                     {
-                        try { server.Describe(true); }
+                        VideoRequested = true;
+                        try { server.Describe(CompatibilityVideo); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     }
@@ -326,7 +329,7 @@ namespace V380Decoder.src
         // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
-            if (!alive || !playing || !videoSetup || f == null) return;
+            if (!alive || !playing || !videoSetup || f == null || f.Codec == VideoCodec.Mjpeg) return;
             // Camera timestamps can repeat or jump backwards (firmware v32).
             uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
             mediaQueue.TryEnqueue(f, video: true, duration: tick);

@@ -10,6 +10,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 - ✅ Snapshot API
 - ✅ Cloud relay streaming support
 - ✅ H.265/HEVC streams (`0x28` keyframes and `0x29` inter frames)
+- Experimental native MJPEG input (`0x09`): complete plaintext JPEG frames, direct snapshots/web preview and on-demand H.264 RTSP (see #27; physical camera confirmation pending)
 - ✅ Automatic media decryption layout detection for protocol versions 20/21
 
 ## Media streaming compatibility
@@ -426,6 +427,24 @@ while viewers are connected.
 ./V380Decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-mjpeg
 ```
 
+### Cameras with native MJPEG input (experimental)
+
+Type `0x09` accepts structurally valid, self-contained 8-bit JPEG images
+(baseline, extended sequential or progressive) immediately after the 16-byte
+camera frame header, irrespective of the Annex-B decryption mode. Frames
+are limited to 16 MiB and 16 megapixels. Unknown encryption, padding, missing
+tables and unsupported JPEG variants are rejected rather than guessed.
+`--output video` emits concatenated JPEG images (use `ffplay -f mjpeg -i pipe:0`);
+the snapshot and web MJPEG endpoints pass through the source JPEG without
+FFmpeg, even if FFmpeg is unavailable.
+
+RTSP and both ONVIF media services expose H.264 Baseline for native MJPEG
+cameras, with one shared FFmpeg MJPEG-to-H.264 encoder started on demand.
+Both profiles reference that same stream. The native RFC 2435 RTP/JPEG
+packetization is not implemented; H.264 keeps existing RTSP clients compatible.
+The encoder drops stale queued JPEG frames if conversion falls behind.
+Testing on a real type-0x09 camera is still required.
+
 ### MJPEG Endpoint
 ```
 http://192.168.1.3:8080/mjpeg
@@ -677,9 +696,9 @@ then the application directory, then absolute directories in PATH. An invalid
 explicit override fails startup rather than silently selecting another binary.
 
 Without FFmpeg, native H.264/H.265 RTSP and audio remain available. Snapshot
-and MJPEG routes return HTTP 503 rather than silently waiting, and ONVIF
+and MJPEG routes for H.264/H.265 sources return HTTP 503 rather than silently waiting, and ONVIF
 reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
-HEVC-to-H.264 compatibility requires FFmpeg with libx264.
+HEVC-to-H.264 and MJPEG-to-H.264 compatibility require FFmpeg with libx264 and the respective decoder.
 
 ImageSharp and H264Sharp are no longer required, even when building from source.
 The prior H.264-only JPEG fallback is intentionally removed; source-only users

@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace V380Decoder.src;
 
-internal sealed record FFmpegInstallation(string Path, bool H264Snapshots, bool HevcSnapshots, bool H264Compatibility)
+internal sealed record FFmpegInstallation(string Path, bool H264Snapshots, bool HevcSnapshots, bool H264Compatibility, bool MjpegCompatibility = false)
 {
     internal bool Snapshots => H264Snapshots || HevcSnapshots;
 }
@@ -58,7 +58,8 @@ internal static class FFmpegResolver
             if (encoders == null || decoders == null) return null;
             bool Has(string output, string codec) => Regex.IsMatch(output, @"(?m)^\s*V[.A-Z]{5}\s+" + codec + @"\s");
             bool h264 = Has(decoders, "h264"), hevc = Has(decoders, "hevc"), jpeg = Has(encoders, "mjpeg");
-            return new(path, h264 && jpeg, hevc && jpeg, hevc && Has(encoders, "libx264"));
+            bool x264 = Has(encoders, "libx264");
+            return new(path, h264 && jpeg, hevc && jpeg, hevc && x264, Has(decoders, "mjpeg") && x264);
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
         { return null; }

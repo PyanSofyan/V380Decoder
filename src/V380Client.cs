@@ -74,6 +74,8 @@ namespace V380Decoder.src
         private readonly AudioOutputFormat audioFormat;
         internal RtspAudioCodec StreamAudioCodec { get; }
         private byte? nativeOutputType;
+        private VideoCodec? nativeVideoOutputCodec;
+        private bool nativeVideoChangeLogged;
         private long nextAudioDiagnostic;
         private VideoStreamInfo streamInfo = new(VideoCodec.H264, 1280, 720, 12, false);
         private TaskCompletionSource videoReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -89,7 +91,9 @@ namespace V380Decoder.src
                     if (type == 33 && HevcSpsParser.TryGetDimensions(nal, out int width, out int height))
                     { frameWidth = width; frameheight = height; }
                 });
-            int fps = rate is > 0 and <= 120 ? rate : 12;
+            int fps = codec == VideoCodec.Mjpeg && previous.Known && previous.Codec == codec &&
+                previous.Width == frameWidth && previous.Height == frameheight
+                ? previous.FrameRate : rate is > 0 and <= 120 ? rate : 12;
             var next = new VideoStreamInfo(codec, frameWidth, frameheight, fps);
             if (next != previous) Volatile.Write(ref streamInfo, next);
             Volatile.Read(ref videoReady).TrySetResult();
@@ -577,6 +581,7 @@ namespace V380Decoder.src
             bool initialMediaReceived = false;
             bool needDecrypt = deviceVersion > 30;
             var videoAssembler = new FragmentAssembler("VIDEO");
+            var jpegAssembler = new FragmentAssembler("MJPEG", JpegPayloadDecoder.MaximumBytes + 16);
             var audioAssembler = new FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, audioPayloadDecoder.Reset);
 
             var header12 = new byte[12];
@@ -635,6 +640,7 @@ namespace V380Decoder.src
                     {
                         monitoring.InvalidHeader();
                         if (type is 0x1A or 0x16) audioAssembler.Discard();
+                        if (type == 0x09) jpegAssembler.Discard();
                         Console.Error.WriteLine($"[SKIP] invalid header type=0x{type:X2} total={totalFrame} cur={curFrame} len={payLen}");
                         continue;
                     }
@@ -659,9 +665,13 @@ namespace V380Decoder.src
 
                     // Legacy cameras use 0x00/0x01 for H.264. Newer HEVC
                     // cameras use 0x28/0x29 for key/inter frames.
-                    if (type is 0x00 or 0x01 or 0x28 or 0x29)
+                    if (type is 0x09 or 0x00 or 0x01 or 0x28 or 0x29)
                     {
-                        if (videoAssembler.TryAppend(
+                        var assembler = type == 0x09 ? jpegAssembler : videoAssembler;
+                        // Media types may change only at a frame boundary.
+                        if (type == 0x09) videoAssembler.Discard();
+                        else jpegAssembler.Discard();
+                        if (assembler.TryAppend(
                                 type, totalFrame, curFrame, payloadBuf, payLen, out byte[] full))
                             HandleVideoFrame(type, full, needDecrypt, mode, rtsp, stdout);
                         continue;
@@ -699,12 +709,13 @@ namespace V380Decoder.src
             finally
             {
                 videoAssembler.Discard();
+                jpegAssembler.Discard();
                 audioAssembler.Discard();
                 CloseStream();
             }
         }
 
-        private void HandleVideoFrame(
+        internal void HandleVideoFrame(
             byte rawType,
             byte[] full,
             bool needDecrypt,
@@ -719,15 +730,33 @@ namespace V380Decoder.src
                 return;
             }
 
-            VideoCodec codec = rawType is 0x28 or 0x29
-                ? VideoCodec.H265
-                : VideoCodec.H264;
-
-            if (!TryExtractVideoPayload(full, codec, needDecrypt, out byte[] payload))
+            VideoCodec codec = rawType == 0x09 ? VideoCodec.Mjpeg : rawType is 0x28 or 0x29 ? VideoCodec.H265 : VideoCodec.H264;
+            byte[] payload;
+            bool decoded;
+            if (codec == VideoCodec.Mjpeg)
+            {
+                decoded = JpegPayloadDecoder.TryDecode(full, out payload, out int width, out int height);
+                if (decoded) { frameWidth = width; frameheight = height; }
+            }
+            else decoded = TryExtractVideoPayload(full, codec, needDecrypt, out payload);
+            if (!decoded)
             {
                 monitoring.VideoDecodeError();
                 Console.Error.WriteLine(
-                    $"[VIDEO] no valid {codec} Annex-B payload type=0x{rawType:X2} len={full.Length}");
+                    $"[VIDEO] no valid {codec} payload type=0x{rawType:X2} len={full.Length}");
+                return;
+            }
+
+            // The raw stdout format cannot renegotiate between JPEG and Annex-B.
+            if (outputMode == OutputMode.Video && nativeVideoOutputCodec.HasValue &&
+                nativeVideoOutputCodec != codec &&
+                (codec == VideoCodec.Mjpeg || nativeVideoOutputCodec == VideoCodec.Mjpeg))
+            {
+                if (!nativeVideoChangeLogged)
+                {
+                    Console.Error.WriteLine("[VIDEO] native format changed; refusing mixed JPEG and Annex-B on stdout");
+                    nativeVideoChangeLogged = true;
+                }
                 return;
             }
 
@@ -738,12 +767,13 @@ namespace V380Decoder.src
             ushort frameType = ReadUInt16LE(full, 4);
             ushort frameRate = ReadUInt16LE(full, 6);
             ulong timestamp = ReadUInt64LE(full, 8);
-            bool isKeyframe = rawType is 0x00 or 0x28;
+            bool isKeyframe = rawType is 0x00 or 0x28 or 0x09;
 
             UpdateVideoInfo(payload, codec, frameRate, isKeyframe);
             monitoring.VideoDecoded(payload.Length, isKeyframe,
-                videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
-                videoPayloadDecoder.SelectedHeaderSize, videoPayloadDecoder.LastScore);
+                codec == VideoCodec.Mjpeg ? "None" : videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
+                codec == VideoCodec.Mjpeg ? 16 : videoPayloadDecoder.SelectedHeaderSize,
+                codec == VideoCodec.Mjpeg ? 0 : videoPayloadDecoder.LastScore);
             snapshotManager.UpdateFrame(
                 payload, frameWidth, frameheight, isKeyframe, codec);
 
@@ -752,7 +782,7 @@ namespace V380Decoder.src
                 RawType = rawType,
                 FrameId = frameId,
                 FrameType = frameType,
-                FrameRate = frameRate,
+                FrameRate = codec == VideoCodec.Mjpeg ? (ushort)StreamInfo.FrameRate : frameRate,
                 Timestamp = timestamp,
                 Codec = codec,
                 Width = frameWidth,
@@ -762,6 +792,7 @@ namespace V380Decoder.src
 
             if (outputMode == OutputMode.Video)
             {
+                nativeVideoOutputCodec = codec;
                 stdout?.Write(payload, 0, payload.Length);
                 stdout?.Flush();
             }
