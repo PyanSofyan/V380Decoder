@@ -270,7 +270,7 @@ SERVER OPTIONS:
   --onvif-url <url>      Public HTTP base URL advertised by ONVIF, e.g. http://192.168.1.3:8080
   --rtsp-url <url>       Public RTSP URI when published ports differ, e.g. rtsp://192.168.1.3:8554/live
 
-  --enable-mjpeg         Enable MJPEG stream for access through browser.
+  --enable-mjpeg         Enable the standalone /mjpeg endpoint (on demand).
   --ffmpeg-path <path>   Override bundled or system FFmpeg executable.
 
   --secure               Enable authentication for ONVIF, RTSP, and API.

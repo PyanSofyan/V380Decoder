@@ -27,7 +27,7 @@ public class SnapshotColorTests
     public async Task MissingFFmpegDoesNotStartSnapshotPipeline()
     {
         using var snapshots = new SnapshotManager(null);
-        snapshots.SetMjpegActive(true);
+        using var sub = snapshots.Subscribe(_ => { });
         snapshots.UpdateFrame(VideoPayloadDecoderTests.BuildHevcAccessUnit(), 64, 64, true, VideoCodec.H265);
         Assert.False(snapshots.IsAvailable);
         Assert.Null(await snapshots.GetSnapshotAsync());
@@ -101,7 +101,6 @@ public class SnapshotColorTests
     public async Task RealMjpegWithHevcProducesDecodableFramesAndDisposes()
     {
         using var snapshots = new SnapshotManager();
-        snapshots.SetMjpegActive(true);
         var result = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var subscriber = snapshots.Subscribe(jpeg => result.TrySetResult(jpeg));
         byte[] hevc = VideoPayloadDecoderTests.BuildHevcAccessUnit();

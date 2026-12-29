@@ -28,6 +28,7 @@ namespace V380Decoder.src
         private readonly DigestAuthentication onvifDigest = new();
         private readonly AuthenticationReplayCache onvifReplay = new();
         private readonly OnvifClock onvifClock = new();
+        private readonly WebPreviewTicket previewTicket = new();
         private readonly string advertisedHttpUrl, advertisedRtspUrl;
         private readonly string cameraName;
         internal int BoundPort => new Uri(app.Urls.First()).Port;
@@ -114,37 +115,7 @@ namespace V380Decoder.src
             if (enableMjpeg)
             {
                 Console.Error.WriteLine($"[MJPEG] http://{ipAddress}:{httpPort}/mjpeg");
-                api.MapGet("/mjpeg", async (HttpContext ctx, CancellationToken ct) =>
-                {
-                    if (!client.snapshotManager.IsAvailable)
-                    { ctx.Response.StatusCode = 503; await ctx.Response.WriteAsync("FFmpeg MJPEG decoding is unavailable", ct); return; }
-                    const string boundary = "mjpegframe";
-                    ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={boundary}";
-                    ctx.Response.Headers.CacheControl = "no-cache";
-
-                    var ch = System.Threading.Channels.Channel.CreateBounded<byte[]>(
-                        new System.Threading.Channels.BoundedChannelOptions(2)
-                        {
-                            FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest
-                        });
-
-                    using var sub = client.snapshotManager.Subscribe(jpeg => ch.Writer.TryWrite(jpeg));
-
-                    try
-                    {
-                        await foreach (var jpeg in ch.Reader.ReadAllAsync(ct))
-                        {
-                            var header = System.Text.Encoding.ASCII.GetBytes(
-                                $"--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg.Length}\r\n\r\n");
-
-                            await ctx.Response.Body.WriteAsync(header, ct);
-                            await ctx.Response.Body.WriteAsync(jpeg, ct);
-                            await ctx.Response.Body.WriteAsync("\r\n"u8.ToArray(), ct);
-                            await ctx.Response.Body.FlushAsync(ct);
-                        }
-                    }
-                    catch (OperationCanceledException) { }
-                });
+                api.MapGet("/mjpeg", (HttpContext ctx, CancellationToken ct) => StreamMjpeg(ctx, ct));
             }
 
             if (enableApi)
@@ -152,7 +123,30 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[WEB] http://{ipAddress}:{httpPort}");
                 Console.Error.WriteLine($"[API] http://{ipAddress}:{httpPort}/api/");
 
-                api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg && client.snapshotManager.IsAvailable), "text/html"));
+                api.MapGet("/", (HttpContext ctx) =>
+                {
+                    bool available = client?.snapshotManager.IsAvailable == true;
+                    ctx.Response.Headers.CacheControl = "no-store";
+                    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+                    string previewUrl = enableMjpeg ? "/mjpeg" : "/web/mjpeg?ticket=" + previewTicket.Issue();
+                    return Results.Content(WebPage.GetHtml(available, previewUrl), "text/html");
+                });
+
+                if (!enableMjpeg)
+                {
+                    // The UI can request a preview without enabling the public MJPEG endpoint.
+                    // A short-lived page ticket limits direct/unsolicited requests; it never
+                    // replaces the normal authentication filter above.
+                    api.MapGet("/web/mjpeg", async (HttpContext ctx, CancellationToken ct) =>
+                    {
+                        if (!previewTicket.Validate(ctx.Request.Query["ticket"].ToString()))
+                        {
+                            ctx.Response.StatusCode = 403;
+                            return;
+                        }
+                        await StreamMjpeg(ctx, ct);
+                    });
+                }
 
                 api.MapGet("/api/quality", () => Results.Ok(client.GetQualityState()));
                 api.MapPost("/api/quality/{quality}", (string quality, HttpContext ctx) =>
@@ -304,6 +298,49 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[ONVIF] {request.Action} status={ctx.Response.StatusCode}");
             else LogUtils.debug($"[ONVIF] status={ctx.Response.StatusCode}");
             await ctx.Response.WriteAsync(response);
+        }
+
+        private async Task StreamMjpeg(HttpContext ctx, CancellationToken requestAborted)
+        {
+            if (client?.snapshotManager.IsAvailable != true)
+            {
+                ctx.Response.StatusCode = 503;
+                await ctx.Response.WriteAsync("FFmpeg MJPEG decoding is unavailable", requestAborted);
+                return;
+            }
+
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, app.Lifetime.ApplicationStopping);
+            CancellationToken ct = lifetime.Token;
+            const string boundary = "mjpegframe";
+            ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={boundary}";
+            ctx.Response.Headers.CacheControl = "no-store";
+
+            var ch = System.Threading.Channels.Channel.CreateBounded<byte[]>(
+                new System.Threading.Channels.BoundedChannelOptions(2)
+                {
+                    FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest
+                });
+
+            using var sub = client.snapshotManager.Subscribe(jpeg => ch.Writer.TryWrite(jpeg));
+            try
+            {
+                // Send headers even if the camera has not produced a keyframe yet.
+                await ctx.Response.StartAsync(ct);
+                await ctx.Response.Body.FlushAsync(ct);
+                await foreach (var jpeg in ch.Reader.ReadAllAsync(ct))
+                {
+                    var header = Encoding.ASCII.GetBytes(
+                        $"--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg.Length}\r\n\r\n");
+
+                    await ctx.Response.Body.WriteAsync(header, ct);
+                    await ctx.Response.Body.WriteAsync(jpeg, ct);
+                    await ctx.Response.Body.WriteAsync("\r\n"u8.ToArray(), ct);
+                    await ctx.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (IOException) { /* Disconnected viewer. The subscription is always released. */ }
+            finally { ch.Writer.TryComplete(); }
         }
 
         public void Stop()

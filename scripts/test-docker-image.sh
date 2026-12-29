@@ -9,6 +9,7 @@ docker run --rm --platform "$V380_TEST_PLATFORM" --entrypoint sh "$V380_TEST_IMA
   . /etc/os-release
   test "$ID" = ubuntu
   test "$VERSION_ID" = 26.04
+  test "$V380_MJPEG_IDLE_TIMEOUT_SECONDS" = 5
   cd /app
   test "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg
   test "$(readlink -f "$(command -v ffmpeg)")" = /app/ffmpeg
