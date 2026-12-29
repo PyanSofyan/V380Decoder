@@ -7,37 +7,70 @@ internal sealed class RtspMediaQueue
 {
     internal const int MaxFrames = 64;
     internal const int MaxBytes = 32 * 1024 * 1024;
+
+    internal readonly record struct Item(FrameData Frame, bool Video, uint Timestamp);
+
     private readonly object gate = new();
-    private readonly Queue<(FrameData Frame, bool Video)> pending = new();
+    private readonly Queue<Item> pending = new();
     private int bytes;
     private volatile bool stopped;
-    private volatile bool overflowed;
+    private long droppedVideo, droppedAudio;
+
+    // Synthetic per-track clocks are advanced on publication, not transmission.
+    // Evicted frames still occupy their original time on the RTP timeline.
+    private uint videoClock, audioClock;
 
     internal bool Stopped => stopped;
-    internal bool Overflowed => overflowed;
 
-    internal bool TryEnqueue(FrameData frame, bool video)
+    internal (long Video, long Audio) DropCounts
     {
-        if (frame?.Payload == null || frame.Payload.Length == 0) return false;
+        get { lock (gate) return (droppedVideo, droppedAudio); }
+    }
+
+    internal bool TryEnqueue(FrameData frame, bool video, uint duration)
+    {
+        if (frame?.Payload == null || frame.Payload.Length == 0 || duration == 0) return false;
         lock (gate)
         {
             if (stopped) return false;
-            if (pending.Count >= MaxFrames || frame.Payload.Length > MaxBytes - bytes)
+
+            uint timestamp;
+            if (video)
             {
-                // Dropping arbitrary predictive video would corrupt decoding;
-                // terminate only this subscriber and let it reconnect instead.
-                overflowed = true;
-                StopLocked();
+                videoClock = unchecked(videoClock + duration);
+                timestamp = videoClock;
+            }
+            else
+            {
+                timestamp = audioClock;
+                audioClock = unchecked(audioClock + duration);
+            }
+
+            // An unqueueable frame must not evict otherwise usable media.
+            if (frame.Payload.Length > MaxBytes)
+            {
+                CountDrop(video);
                 return false;
             }
-            pending.Enqueue((frame, video));
+
+            // Prefer current footage to a growing delay. Drop oldest complete
+            // queued units, never the item currently being packetized. Resume
+            // immediately with the remaining media, even predictive frames.
+            while (pending.Count >= MaxFrames || frame.Payload.Length > MaxBytes - bytes)
+            {
+                var old = pending.Dequeue();
+                bytes -= old.Frame.Payload.Length;
+                CountDrop(old.Video);
+            }
+
+            pending.Enqueue(new Item(frame, video, timestamp));
             bytes += frame.Payload.Length;
             Monitor.Pulse(gate);
             return true;
         }
     }
 
-    internal bool TryTake(out (FrameData Frame, bool Video) item)
+    internal bool TryTake(out Item item)
     {
         lock (gate)
         {
@@ -53,16 +86,20 @@ internal sealed class RtspMediaQueue
         }
     }
 
-    internal void Stop()
+    private void CountDrop(bool video)
     {
-        lock (gate) StopLocked();
+        if (video) droppedVideo++;
+        else droppedAudio++;
     }
 
-    private void StopLocked()
+    internal void Stop()
     {
-        stopped = true;
-        pending.Clear();
-        bytes = 0;
-        Monitor.PulseAll(gate);
+        lock (gate)
+        {
+            stopped = true;
+            pending.Clear();
+            bytes = 0;
+            Monitor.PulseAll(gate);
+        }
     }
 }

@@ -34,9 +34,6 @@ namespace V380Decoder.src
         private uint videoSsrc = (uint)new Random().Next();
         private uint audioSsrc = (uint)new Random().Next();
 
-        // Camera timestamps can repeat or jump backwards (firmware v32).
-        private uint videoRtpClock, audioRtpClock;
-
         public event Action OnClose;
 
         internal (bool Playing, bool Compatibility, bool Video, bool Audio, bool Udp) SubscriberMetrics()
@@ -329,16 +326,32 @@ namespace V380Decoder.src
         // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
-            if (alive && playing && videoSetup) mediaQueue.TryEnqueue(f, video: true);
+            if (!alive || !playing || !videoSetup || f == null) return;
+            // Camera timestamps can repeat or jump backwards (firmware v32).
+            uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
+            mediaQueue.TryEnqueue(f, video: true, duration: tick);
         }
 
         public void PushAudio(FrameData f)
         {
-            if (alive && playing && audioSetup) mediaQueue.TryEnqueue(f, video: false);
+            if (!alive || !playing || !audioSetup || f?.Payload == null) return;
+            int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
+            if (f.Payload.Length % bytesPerSample != 0) return;
+            mediaQueue.TryEnqueue(f, video: false, duration: (uint)(f.Payload.Length / bytesPerSample));
         }
 
         private void MediaLoop()
         {
+            long nextDropLog = 0;
+            (long Video, long Audio) lastReported = default;
+            void ReportDrops()
+            {
+                var counts = mediaQueue.DropCounts;
+                if (counts == lastReported) return;
+                Console.Error.WriteLine($"[RTSP#{id}] media backlog: dropped video={counts.Video} audio={counts.Audio} (session totals)");
+                lastReported = counts;
+            }
+
             try
             {
                 while (mediaQueue.TryTake(out var item))
@@ -346,8 +359,14 @@ namespace V380Decoder.src
                     lock (mediaState)
                     {
                         if (!alive || mediaQueue.Stopped) break;
-                        if (item.Video) WriteVideo(item.Frame);
-                        else WriteAudio(item.Frame);
+                        if (item.Video) WriteVideo(item.Frame, item.Timestamp);
+                        else WriteAudio(item.Frame, item.Timestamp);
+                    }
+                    // Report from the sender, not the camera/encoder producer.
+                    if (Environment.TickCount64 >= nextDropLog)
+                    {
+                        ReportDrops();
+                        nextDropLog = Environment.TickCount64 + 5000;
                     }
                 }
             }
@@ -358,19 +377,14 @@ namespace V380Decoder.src
             }
             finally
             {
-                if (mediaQueue.Overflowed)
-                    Console.Error.WriteLine($"[RTSP#{id}] media backlog exceeded; closing slow client");
+                ReportDrops();
                 Close();
             }
         }
 
         // ── RTP video (Annex-B H.264/H.265 → RTP) ──────────
-        private void WriteVideo(FrameData f)
+        private void WriteVideo(FrameData f, uint rts)
         {
-            // Advance once per access unit; use the advertised rate, or 12 fps.
-            uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
-            videoRtpClock += tick;
-            uint rts = videoRtpClock;
             var nals = new List<byte[]>();
             RtspServer.ParseNals(f.Payload, f.Codec, (_, nal) => nals.Add(nal));
 
@@ -470,19 +484,17 @@ namespace V380Decoder.src
         }
 
         // ── RTP audio push (negotiated 8 kHz mono samples) ──────
-        private void WriteAudio(FrameData f)
+        private void WriteAudio(FrameData f, uint timestamp)
         {
-            // Use synthetic RTP timestamps to prevent DTS discontinuities
-            // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet
+            // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet.
             int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
-            if (f.Payload == null || f.Payload.Length % bytesPerSample != 0) return;
             int CHUNK = 160 * bytesPerSample;
             for (int off = 0; off < f.Payload.Length; off += CHUNK)
             {
                 int len = Math.Min(CHUNK, f.Payload.Length - off);
-                SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, audioRtpClock, audioSsrc,
+                SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, timestamp, audioSsrc,
                         f.Payload, off, len, marker: false);
-                audioRtpClock += (uint)(len / bytesPerSample);
+                timestamp = unchecked(timestamp + (uint)(len / bytesPerSample));
             }
         }
 
