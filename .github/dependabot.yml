@@ -12,9 +12,10 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # Preserve the Linux release ABI and stay on .NET 10 LTS.
+      # Keep the native FFmpeg builder on Ubuntu 22.04 LTS for its glibc ABI.
       - dependency-name: ubuntu
-        versions: [">= 24.04"]
+        versions: [">= 22.10"]
+      # Keep the build SDK and production runtime on .NET 10 LTS.
       - dependency-name: mcr.microsoft.com/dotnet/sdk
         update-types: ["version-update:semver-major"]
       - dependency-name: mcr.microsoft.com/dotnet/aspnet
