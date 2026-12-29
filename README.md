@@ -400,6 +400,13 @@ For installation and configuration, see [Zabbix 7.4 / 8.0 monitoring](monitoring
 
 Control your camera through a web interface or REST API.
 
+The control panel displays the live camera preview only when `--enable-mjpeg`
+is set and FFmpeg can decode the video stream. Without it, control functions
+remain available without continuous MJPEG decoding. To enable both the panel
+and its live preview, use `--enable-api --enable-mjpeg`. The preview preserves
+the complete frame and its aspect ratio, including portrait and stacked
+multi-lens streams. MJPEG decoding uses additional CPU.
+
 **Enable MJPEG Stream:**
 ```bash
 ./V380Decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-mjpeg

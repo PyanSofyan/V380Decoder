@@ -7,14 +7,15 @@ namespace V380Decoder.src
 {
     public class WebPage
     {
-        public static string GetHtml(bool enableMjpeg)
+        public static string GetHtml(bool enableMjpeg) => GetHtml(enableMjpeg, true);
+
+        public static string GetHtml(bool enableMjpeg, bool mjpegAvailable)
         {
-            string sectionMjpeg = enableMjpeg ? @"
-            <div class='section'>
-                <div class='section-title'>Live Stream</div>
-                <img class='live-frame' alt='Loading stream...' src='/mjpeg'>
-            </div>
-            " : "";
+            string previewContent = !enableMjpeg
+                ? "<p class='preview-note'>Live preview is disabled. Start V380Decoder with <code>--enable-mjpeg</code> to enable it.</p>"
+                : !mjpegAvailable
+                    ? "<p class='preview-note'>Live preview is unavailable: FFmpeg decoding for this stream is unavailable.</p>"
+                    : "<img class='live-frame' alt='Camera live stream' src='/mjpeg'>";
             return $@"
             <!DOCTYPE html>
             <html>
@@ -157,10 +158,19 @@ namespace V380Decoder.src
                     }}
 
                     .live-frame {{
-                        width: 100%;
-                        aspect-ratio: 16 / 9;
-                        object-fit: cover;
+                        display: block;
+                        width: auto;
+                        height: auto;
+                        max-width: 100%;
+                        max-height: 85vh;
+                        margin-inline: auto;
+                        object-fit: contain;
                         border-radius: 15px;
+                    }}
+
+                    .preview-note {{
+                        color: #666;
+                        line-height: 1.5;
                     }}
                 </style>
             </head>
@@ -169,7 +179,10 @@ namespace V380Decoder.src
                 <div class='container'>
                     <h1>V380 Control</h1>
 
-                    {sectionMjpeg}
+                    <div class='section'>
+                        <div class='section-title'>Live Stream</div>
+                        {previewContent}
+                    </div>
                     
                     <div class='section'>
                         <div class='section-title'>PTZ Control</div>

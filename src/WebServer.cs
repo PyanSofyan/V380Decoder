@@ -152,7 +152,7 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[WEB] http://{ipAddress}:{httpPort}");
                 Console.Error.WriteLine($"[API] http://{ipAddress}:{httpPort}/api/");
 
-                api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg && client.snapshotManager.IsAvailable), "text/html"));
+                api.MapGet("/", () => Results.Content(WebPage.GetHtml(enableMjpeg, enableMjpeg && client.snapshotManager.IsAvailable), "text/html"));
 
                 api.MapGet("/api/quality", () => Results.Ok(client.GetQualityState()));
                 api.MapPost("/api/quality/{quality}", (string quality, HttpContext ctx) =>
