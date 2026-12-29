@@ -12,7 +12,12 @@ namespace V380Decoder.src
         private readonly RtspServer server;
         private readonly bool secure;
         private bool authenticated;
-        private Thread readThread;
+        private Thread readThread, mediaThread;
+        private const int SendTimeoutMs = 3000;
+        private readonly RtspMediaQueue mediaQueue = new();
+        // Only the session's reader/writer may take this lock; camera and
+        // compatibility encoder producers must never acquire it.
+        private readonly object mediaState = new();
         private volatile bool playing;
         private volatile bool alive = true;
         private volatile bool videoSetup, audioSetup;
@@ -29,14 +34,11 @@ namespace V380Decoder.src
         private uint videoSsrc = (uint)new Random().Next();
         private uint audioSsrc = (uint)new Random().Next();
 
-        // Camera timestamps can repeat or jump backwards (firmware v32).
-        private uint videoRtpClock, audioRtpClock;
-
         public event Action OnClose;
 
         internal (bool Playing, bool Compatibility, bool Video, bool Audio, bool Udp) SubscriberMetrics()
         {
-            bool active = playing;
+            bool active = alive && playing && !mediaQueue.Stopped;
             bool video = active && videoSetup, audio = active && audioSetup;
             return (active, active && CompatibilityVideo, video, audio,
                 (video && videoUdp != null) || (audio && audioUdp != null));
@@ -47,7 +49,7 @@ namespace V380Decoder.src
             this.id = id; this.tcp = tcp; this.server = server;
             this.secure = secure;
             this.authenticated = !secure; // if not secure, auto-authenticate
-            tcp.SendTimeout = 3000;
+            tcp.SendTimeout = SendTimeoutMs;
             ns = tcp.GetStream();
         }
 
@@ -62,9 +64,15 @@ namespace V380Decoder.src
             if (Interlocked.Exchange(ref closed, 1) != 0) return;
             alive = false;
             playing = false;
+            mediaQueue.Stop();
+            // Interrupt any in-flight TCP write before waiting for mediaState.
             try { tcp.Close(); } catch { }
-            videoUdp?.Dispose();
-            audioUdp?.Dispose();
+            lock (mediaState)
+            {
+                videoUdp?.Dispose();
+                audioUdp?.Dispose();
+                videoUdp = audioUdp = null;
+            }
             OnClose?.Invoke();
         }
 
@@ -136,6 +144,7 @@ namespace V380Decoder.src
             {
                 Destination = new IPEndPoint(remote, port);
                 Rtp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+                Rtp.Client.SendTimeout = SendTimeoutMs;
                 try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); }
                 catch { Rtp.Dispose(); throw; }
             }
@@ -201,7 +210,9 @@ namespace V380Decoder.src
                     }
 
                 case "SETUP":
+                    lock (mediaState)
                     {
+                        if (!alive) return;
                         string track = Uri.TryCreate(url, UriKind.Absolute, out var trackUri) ? trackUri.AbsolutePath.Split('/').Last() : "";
                         if (track is not ("trackID=0" or "trackID=1"))
                         { Send($"RTSP/1.0 404 Not Found\r\nCSeq: {cseq}\r\n\r\n"); break; }
@@ -249,11 +260,22 @@ namespace V380Decoder.src
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     }
-                    var trackInfo = new List<string>();
-                    if (videoSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=0;seq={videoSeq}");
-                    if (audioSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=1;seq={audioSeq}");
-                    Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
-                    playing = true;
+                    lock (mediaState)
+                    {
+                        if (!alive) return;
+                        var trackInfo = new List<string>();
+                        if (videoSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=0;seq={videoSeq}");
+                        if (audioSetup) trackInfo.Add($"url={publicUrl.TrimEnd('/')}/trackID=1;seq={audioSeq}");
+                        // Enable enqueueing before the reply, but hold mediaState
+                        // so no RTP is sent before the PLAY response (or RTP-Info).
+                        playing = true;
+                        Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
+                        if (mediaThread == null)
+                        {
+                            mediaThread = new Thread(MediaLoop) { IsBackground = true, Name = $"rtsp-media-{id}" };
+                            mediaThread.Start();
+                        }
+                    }
                     Console.Error.WriteLine($"[RTSP#{id}] playing");
                     break;
 
@@ -291,28 +313,78 @@ namespace V380Decoder.src
 
         void Send(string s, byte[] body = null)
         {
-            try
+            byte[] b = Encoding.ASCII.GetBytes(s);
+            lock (ns)
             {
-                byte[] b = Encoding.ASCII.GetBytes(s);
-                lock (ns)
-                {
-                    ns.Write(b, 0, b.Length);
-                    if (body != null) ns.Write(body, 0, body.Length);
-                    ns.Flush();
-                }
+                ns.Write(b, 0, b.Length);
+                if (body != null) ns.Write(body, 0, body.Length);
+                ns.Flush();
             }
-            catch { alive = false; }
         }
 
-        // ── RTP video push (Annex-B H.264/H.265 → RTP) ──────────
+        // Called by camera reception and by the shared compatibility encoder.
+        // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
-            if (!playing || !videoSetup) return;
-
-            // Advance once per access unit; use the advertised rate, or 12 fps.
+            if (!alive || !playing || !videoSetup || f == null) return;
+            // Camera timestamps can repeat or jump backwards (firmware v32).
             uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
-            videoRtpClock += tick;
-            uint rts = videoRtpClock;
+            mediaQueue.TryEnqueue(f, video: true, duration: tick);
+        }
+
+        public void PushAudio(FrameData f)
+        {
+            if (!alive || !playing || !audioSetup || f?.Payload == null) return;
+            int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
+            if (f.Payload.Length % bytesPerSample != 0) return;
+            mediaQueue.TryEnqueue(f, video: false, duration: (uint)(f.Payload.Length / bytesPerSample));
+        }
+
+        private void MediaLoop()
+        {
+            long nextDropLog = 0;
+            (long Video, long Audio) lastReported = default;
+            void ReportDrops()
+            {
+                var counts = mediaQueue.DropCounts;
+                if (counts == lastReported) return;
+                Console.Error.WriteLine($"[RTSP#{id}] media backlog: dropped video={counts.Video} audio={counts.Audio} (session totals)");
+                lastReported = counts;
+            }
+
+            try
+            {
+                while (mediaQueue.TryTake(out var item))
+                {
+                    lock (mediaState)
+                    {
+                        if (!alive || mediaQueue.Stopped) break;
+                        if (item.Video) WriteVideo(item.Frame, item.Timestamp);
+                        else WriteAudio(item.Frame, item.Timestamp);
+                    }
+                    // Report from the sender, not the camera/encoder producer.
+                    if (Environment.TickCount64 >= nextDropLog)
+                    {
+                        ReportDrops();
+                        nextDropLog = Environment.TickCount64 + 5000;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (alive && !mediaQueue.Stopped)
+                    Console.Error.WriteLine($"[RTSP#{id}] media send failed ({ex.GetType().Name}); closing session");
+            }
+            finally
+            {
+                ReportDrops();
+                Close();
+            }
+        }
+
+        // ── RTP video (Annex-B H.264/H.265 → RTP) ──────────
+        private void WriteVideo(FrameData f, uint rts)
+        {
             var nals = new List<byte[]>();
             RtspServer.ParseNals(f.Payload, f.Codec, (_, nal) => nals.Add(nal));
 
@@ -412,27 +484,24 @@ namespace V380Decoder.src
         }
 
         // ── RTP audio push (negotiated 8 kHz mono samples) ──────
-        public void PushAudio(FrameData f)
+        private void WriteAudio(FrameData f, uint timestamp)
         {
-            if (!playing || !audioSetup) return;
-
-            // Use synthetic RTP timestamps to prevent DTS discontinuities
-            // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet
+            // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet.
             int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
-            if (f.Payload == null || f.Payload.Length % bytesPerSample != 0) return;
             int CHUNK = 160 * bytesPerSample;
             for (int off = 0; off < f.Payload.Length; off += CHUNK)
             {
                 int len = Math.Min(CHUNK, f.Payload.Length - off);
-                SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, audioRtpClock, audioSsrc,
+                SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, timestamp, audioSsrc,
                         f.Payload, off, len, marker: false);
-                audioRtpClock += (uint)(len / bytesPerSample);
+                timestamp = unchecked(timestamp + (uint)(len / bytesPerSample));
             }
         }
 
         void SendRtp(byte channel, byte pt, ushort seq, uint ts, uint ssrc,
                      byte[] payload, int offset, int length, bool marker)
         {
+            if (!alive || mediaQueue.Stopped) throw new IOException("RTSP session is closing");
             int rtpLen = 12 + length;
             var frame = new byte[4 + rtpLen];
 
@@ -456,13 +525,9 @@ namespace V380Decoder.src
 
             Array.Copy(payload, offset, frame, 16, length);
 
-            try
-            {
-                var udp = pt == RtspAudio.PayloadType(server.AudioCodec) ? audioUdp : videoUdp;
-                if (udp != null) udp.Rtp.Send(frame.AsSpan(4), udp.Destination);
-                else lock (ns) { ns.Write(frame, 0, frame.Length); }
-            }
-            catch { Close(); }
+            var udp = pt == RtspAudio.PayloadType(server.AudioCodec) ? audioUdp : videoUdp;
+            if (udp != null) udp.Rtp.Send(frame.AsSpan(4), udp.Destination);
+            else lock (ns) { ns.Write(frame, 0, frame.Length); }
         }
     }
 }

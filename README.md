@@ -195,6 +195,19 @@ Download Latest [Release](https://github.com/PyanSofyan/V380decoder/releases/lat
 rtsp://192.168.1.3:8554/live
 ```
 
+Each playing RTSP client has an independent bounded media queue and sender.
+A slow or disconnected TCP/UDP client cannot block camera reception, another
+subscriber, or the shared H.264 compatibility encoder. The queue holds at
+most 64 complete video/audio frames and 32 MiB of payload, plus one in-flight
+frame. On overflow, the oldest complete queued frames are discarded to keep
+the most recent footage. An oversized frame is discarded without evicting
+other media. Transmission continues without waiting for a keyframe; temporary
+video artifacts or audio gaps may occur, depending on the decoder. RTP
+timestamps account for discarded media, and sequence numbers remain consecutive
+for packets actually sent. Overflow alone does not close the session. A socket
+send error or three-second send timeout still disconnects only that client.
+No additional CLI flags are required.
+
 **Access snapshot:**
 ```
 http://192.168.1.3:8080/snapshot
