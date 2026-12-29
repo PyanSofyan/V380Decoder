@@ -27,7 +27,6 @@ namespace V380Decoder.src
         private readonly string username, password;
         private readonly SourceStream source;
         private readonly OutputMode mode;
-        private readonly bool enableMjpeg;
         private uint authTicket, sessionId;
         private ushort deviceVersion, communicationVersion;
         private readonly object qualityLock = new();
@@ -118,13 +117,12 @@ namespace V380Decoder.src
             this.password = password;
             this.source = source;
             this.mode = mode;
-            this.enableMjpeg = enableMjpeg;
             this.audioFormat = audioFormat;
             StreamAudioCodec = rtspAudioCodec;
             videoPayloadDecoder = new VideoPayloadDecoder(aesKey);
             audioPayloadDecoder = new AudioPayloadDecoder(aesKey);
+            // The MJPEG flag controls the HTTP endpoint, not continuous decoding.
             snapshotManager = new SnapshotManager();
-            snapshotManager.SetMjpegActive(enableMjpeg);
         }
 
         public void Run(RtspServer rtsp, CancellationToken ct)

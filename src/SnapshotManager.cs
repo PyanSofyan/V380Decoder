@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Threading.Channels;
 
 namespace V380Decoder.src;
@@ -8,9 +9,14 @@ public sealed class SnapshotManager : IDisposable
     internal const int MaximumJpegBytes = 16 * 1024 * 1024;
     private readonly FFmpegInstallation ffmpeg;
     private readonly object state = new();
-    private readonly object subscribersLock = new();
     private readonly List<Action<byte[]>> subscribers = new();
     private readonly CancellationTokenSource stop = new();
+    private readonly TimeProvider timeProvider;
+    private readonly TimeSpan idleTimeout;
+    private ITimer idleTimer;
+    private long idleVersion;
+    private CancellationTokenSource generationStop = new();
+    private TaskCompletionSource firstLiveFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim snapshotGate = new(1, 1);
     private readonly Channel<DecodeFrame> queue = Channel.CreateBounded<DecodeFrame>(
         new BoundedChannelOptions(30) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
@@ -24,13 +30,25 @@ public sealed class SnapshotManager : IDisposable
     private sealed record DecodeFrame(byte[] Data, VideoCodec Codec, bool Keyframe, bool Restart, long Generation);
     private sealed record Pipe(Process Process, Task Output, Task Errors, long Generation);
     private Pipe activePipe;
+    private int mjpegProcessId;
+
+    internal bool IsMjpegActive { get { lock (state) return mjpegActive; } }
+    internal int MjpegProcessId => Volatile.Read(ref mjpegProcessId);
+    internal int MjpegSubscriberCount { get { lock (state) return subscribers.Count; } }
 
     public SnapshotManager() : this(FFmpegResolver.Current) { }
-    internal SnapshotManager(FFmpegInstallation installation)
+    internal SnapshotManager(FFmpegInstallation installation, TimeSpan? idleTimeout = null, TimeProvider timeProvider = null)
     {
         ffmpeg = installation;
+        this.idleTimeout = idleTimeout ?? ParseMjpegIdleTimeout(Environment.GetEnvironmentVariable("V380_MJPEG_IDLE_TIMEOUT_SECONDS"));
+        this.timeProvider = timeProvider ?? TimeProvider.System;
         worker = ffmpeg?.Snapshots == true ? Task.Run(DecodeLoop) : Task.CompletedTask;
     }
+
+    // Zero disables the grace period. Invalid or excessive values fall back to five seconds.
+    internal static TimeSpan ParseMjpegIdleTimeout(string value) =>
+        TimeSpan.FromSeconds(int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seconds)
+            && seconds >= 0 && seconds <= 3600 ? seconds : 5);
 
     public bool IsAvailable
     {
@@ -40,15 +58,59 @@ public sealed class SnapshotManager : IDisposable
     private bool Supports(VideoCodec value) => value == VideoCodec.H265
         ? ffmpeg?.HevcSnapshots == true : ffmpeg?.H264Snapshots == true;
 
-    public void SetMjpegActive(bool active)
+    // Called with state held. The wake-up also stops a decoder when no new
+    // camera frames arrive (for example during an outage). If the queue is
+    // full, queued frames already wake the worker and are generation-checked.
+    private void AdvanceGeneration()
+    {
+        generation++;
+        firstLiveFrame.TrySetResult();
+        firstLiveFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        generationStop.Cancel();
+        generationStop.Dispose();
+        generationStop = new();
+        queue.Writer.TryWrite(new(Array.Empty<byte>(), codec, false, true, generation));
+    }
+
+    private void SetMjpegActive(bool active)
+    {
+        active = active && ffmpeg?.Snapshots == true;
+        if (mjpegActive == active) return;
+        mjpegActive = active;
+        awaitingKeyframe = true;
+        cachedJpeg = null;
+        AdvanceGeneration();
+    }
+
+    private void CancelIdleTimer()
+    {
+        idleVersion++;
+        idleTimer?.Dispose();
+        idleTimer = null;
+    }
+
+    private void Unsubscribe(Action<byte[]> callback)
     {
         lock (state)
         {
-            if (mjpegActive == active) return;
-            mjpegActive = active && ffmpeg?.Snapshots == true;
-            awaitingKeyframe = true;
-            generation++;
-            cachedJpeg = null;
+            if (disposed != 0 || !subscribers.Remove(callback) || subscribers.Count != 0 || !mjpegActive) return;
+            CancelIdleTimer();
+            if (idleTimeout == TimeSpan.Zero)
+            {
+                SetMjpegActive(false);
+                return;
+            }
+
+            long version = idleVersion;
+            idleTimer = timeProvider.CreateTimer(_ =>
+            {
+                lock (state)
+                {
+                    if (disposed != 0 || version != idleVersion || subscribers.Count != 0) return;
+                    CancelIdleTimer();
+                    SetMjpegActive(false);
+                }
+            }, null, idleTimeout, Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -56,12 +118,11 @@ public sealed class SnapshotManager : IDisposable
     {
         lock (state)
         {
+            if (disposed != 0) return;
             codecKnown = false;
             vps = sps = pps = keyframe = cachedJpeg = null;
-            generation++;
             awaitingKeyframe = true;
-            // Wake the worker to stop an idle process from the previous stream.
-            queue.Writer.TryWrite(new(Array.Empty<byte>(), codec, false, true, generation));
+            AdvanceGeneration();
         }
     }
 
@@ -70,13 +131,14 @@ public sealed class SnapshotManager : IDisposable
         if (ffmpeg?.Snapshots != true || Volatile.Read(ref disposed) != 0) return;
         lock (state)
         {
+            if (disposed != 0) return;
             if (!codecKnown || codec != value)
             {
                 codecKnown = true;
                 codec = value;
                 vps = sps = pps = keyframe = cachedJpeg = null;
-                generation++;
                 awaitingKeyframe = true;
+                AdvanceGeneration();
             }
             if (!Supports(codec)) return;
             AnnexB.Parse(frame, codec, (type, nal) =>
@@ -121,18 +183,31 @@ public sealed class SnapshotManager : IDisposable
         bool entered = false;
         try
         {
-            lock (state) { if (mjpegActive) return cachedJpeg; }
+            lock (state) { if (mjpegActive && cachedJpeg != null) return cachedJpeg; }
             await snapshotGate.WaitAsync(timeout.Token);
             entered = true;
             byte[] input;
             VideoCodec selected;
             long version;
-            lock (state)
+            while (true)
             {
-                if (mjpegActive || keyframe == null || !HasParameterSets()) return cachedJpeg;
-                input = Prepend(keyframe);
-                selected = codec;
-                version = generation;
+                Task pending;
+                lock (state)
+                {
+                    if (!mjpegActive)
+                    {
+                        if (keyframe == null || !HasParameterSets()) return cachedJpeg;
+                        input = Prepend(keyframe);
+                        selected = codec;
+                        version = generation;
+                        break;
+                    }
+                    if (cachedJpeg != null) return cachedJpeg;
+                    // During on-demand startup, share the live decoder instead
+                    // of returning 503 immediately or opening a second process.
+                    pending = firstLiveFrame.Task;
+                }
+                await pending.WaitAsync(timeout.Token);
             }
             byte[] jpeg = await DecodeOneFrame(input, selected, timeout.Token);
             lock (state)
@@ -205,25 +280,29 @@ public sealed class SnapshotManager : IDisposable
             await foreach (DecodeFrame frame in queue.Reader.ReadAllAsync(stop.Token))
             {
                 long currentGeneration;
-                bool current;
+                CancellationTokenSource frameTimeout;
                 lock (state)
                 {
                     currentGeneration = generation;
-                    current = frame.Generation == generation && mjpegActive;
+                    frameTimeout = frame.Generation == generation && mjpegActive && frame.Data.Length != 0
+                        ? CancellationTokenSource.CreateLinkedTokenSource(stop.Token, generationStop.Token) : null;
                 }
+                using var timeout = frameTimeout;
                 if (activePipe != null && activePipe.Generation != currentGeneration) await StopPipe();
-                if (!current || frame.Data.Length == 0) continue;
+                if (timeout == null) continue;
                 try
                 {
+                    timeout.Token.ThrowIfCancellationRequested();
                     if (activePipe == null || activePipe.Generation != frame.Generation || activePipe.Process.HasExited || activePipe.Output.IsCompleted || frame.Restart)
                     {
                         await StopPipe();
                         if (!frame.Keyframe) continue;
+                        timeout.Token.ThrowIfCancellationRequested();
                         Process process = Start(frame.Codec, false);
                         activePipe = new(process, ReadMjpeg(process.StandardOutput.BaseStream, frame.Generation, stop.Token),
                             process.StandardError.BaseStream.CopyToAsync(Stream.Null, stop.Token), frame.Generation);
+                        Volatile.Write(ref mjpegProcessId, process.Id);
                     }
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
                     timeout.CancelAfter(TimeSpan.FromSeconds(5));
                     await activePipe.Process.StandardInput.BaseStream.WriteAsync(frame.Data, timeout.Token);
                     await activePipe.Process.StandardInput.BaseStream.FlushAsync(timeout.Token);
@@ -231,8 +310,13 @@ public sealed class SnapshotManager : IDisposable
                 catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
                 {
                     await StopPipe();
-                    lock (state) { if (frame.Generation == generation) awaitingKeyframe = true; }
-                    if (!stop.IsCancellationRequested) LogUtils.debug("[SNAP] FFmpeg MJPEG failed: " + ex.Message);
+                    bool relevant;
+                    lock (state)
+                    {
+                        relevant = frame.Generation == generation;
+                        if (relevant) awaitingKeyframe = true;
+                    }
+                    if (relevant && !stop.IsCancellationRequested) LogUtils.debug("[SNAP] FFmpeg MJPEG failed: " + ex.Message);
                 }
             }
         }
@@ -270,13 +354,14 @@ public sealed class SnapshotManager : IDisposable
 
     private Task ReadMjpeg(Stream output, long version, CancellationToken ct) => ReadJpegs(output, jpeg =>
     {
+        Action<byte[]>[] callbacks;
         lock (state)
         {
             if (version != generation || !mjpegActive || stop.IsCancellationRequested) return;
             cachedJpeg = jpeg;
+            firstLiveFrame.TrySetResult();
+            callbacks = subscribers.ToArray();
         }
-        Action<byte[]>[] callbacks;
-        lock (subscribersLock) callbacks = subscribers.ToArray();
         foreach (var callback in callbacks) { try { callback(jpeg); } catch { } }
     }, ct);
 
@@ -288,25 +373,44 @@ public sealed class SnapshotManager : IDisposable
         FFmpegResolver.Kill(pipe.Process);
         try { await Task.WhenAll(pipe.Output, pipe.Errors).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or TimeoutException) { }
-        pipe.Process.Dispose();
+        finally
+        {
+            pipe.Process.Dispose();
+            Volatile.Write(ref mjpegProcessId, 0);
+        }
     }
 
     public IDisposable Subscribe(Action<byte[]> callback)
     {
-        lock (subscribersLock) subscribers.Add(callback);
-        return new Subscription(() => { lock (subscribersLock) subscribers.Remove(callback); });
+        ArgumentNullException.ThrowIfNull(callback);
+        lock (state)
+        {
+            ObjectDisposedException.ThrowIf(disposed != 0, this);
+            CancelIdleTimer();
+            subscribers.Add(callback);
+            SetMjpegActive(true);
+        }
+        return new Subscription(() => Unsubscribe(callback));
     }
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        lock (state)
+        {
+            CancelIdleTimer();
+            subscribers.Clear();
+            SetMjpegActive(false);
+        }
         stop.Cancel();
         queue.Writer.TryComplete();
         worker.GetAwaiter().GetResult();
+        generationStop.Dispose();
     }
 
     private sealed class Subscription(Action dispose) : IDisposable
     {
-        public void Dispose() => dispose();
+        private Action release = dispose;
+        public void Dispose() => Interlocked.Exchange(ref release, null)?.Invoke();
     }
 }

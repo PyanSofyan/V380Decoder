@@ -7,15 +7,11 @@ namespace V380Decoder.src
 {
     public class WebPage
     {
-        public static string GetHtml(bool enableMjpeg) => GetHtml(enableMjpeg, true);
-
-        public static string GetHtml(bool enableMjpeg, bool mjpegAvailable)
+        public static string GetHtml(bool mjpegAvailable, string previewUrl = "/mjpeg")
         {
-            string previewContent = !enableMjpeg
-                ? "<p class='preview-note'>Live preview is disabled. Start V380Decoder with <code>--enable-mjpeg</code> to enable it.</p>"
-                : !mjpegAvailable
-                    ? "<p class='preview-note'>Live preview is unavailable: FFmpeg decoding for this stream is unavailable.</p>"
-                    : "<img class='live-frame' alt='Camera live stream' src='/mjpeg'>";
+            string previewContent = !mjpegAvailable
+                ? "<p class='preview-note'>Live preview is unavailable: FFmpeg decoding for this stream is unavailable.</p>"
+                : $"<img class='live-frame' alt='Camera live stream' src='{System.Net.WebUtility.HtmlEncode(previewUrl)}'>";
             return $@"
             <!DOCTYPE html>
             <html>

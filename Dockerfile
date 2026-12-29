@@ -36,6 +36,7 @@ RUN set -eux; \
     dotnet publish V380Decoder.csproj -c Release -r "$rid" --self-contained false --no-restore -o /app
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-resolute
+ENV V380_MJPEG_IDLE_TIMEOUT_SECONDS=5
 WORKDIR /app
 COPY --from=build /app .
 COPY --from=ffmpeg-build /out/ /app/

@@ -149,7 +149,7 @@ The following additional software/firmware combinations were tested by [Aspirant
 | `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
 | `--enable-api` | `false` | No | Enable Web UI and REST API |
-| `--enable-mjpeg` | `false` | No | Enable MJPEG stream |
+| `--enable-mjpeg` | `false` | No | Enable standalone MJPEG endpoint (on demand) |
 | `--ffmpeg-path` | bundled/system | No | Explicit FFmpeg executable path (also `V380_FFMPEG_PATH`) |
 | `--rtsp-port` | `8554` | No | RTSP server port |
 | `--http-port` | `8080` | No | Web server port (for ONVIF/API) |
@@ -400,12 +400,13 @@ For installation and configuration, see [Zabbix 7.4 / 8.0 monitoring](monitoring
 
 Control your camera through a web interface or REST API.
 
-The control panel displays the live camera preview only when `--enable-mjpeg`
-is set and FFmpeg can decode the video stream. Without it, control functions
-remain available without continuous MJPEG decoding. To enable both the panel
-and its live preview, use `--enable-api --enable-mjpeg`. The preview preserves
-the complete frame and its aspect ratio, including portrait and stacked
-multi-lens streams. MJPEG decoding uses additional CPU.
+The control panel enabled by `--enable-api` includes a live camera preview
+when FFmpeg can decode the video stream. `--enable-mjpeg` is only needed
+for the standalone `/mjpeg` endpoint. Both use a shared MJPEG decoder
+that starts on demand and stops after the last viewer disconnects.
+The preview preserves the complete frame and its aspect ratio, including
+portrait and stacked multi-lens streams. MJPEG decoding uses additional CPU
+while viewers are connected.
 
 **Enable MJPEG Stream:**
 ```bash
