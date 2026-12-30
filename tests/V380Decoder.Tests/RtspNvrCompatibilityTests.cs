@@ -43,6 +43,7 @@ public class RtspNvrCompatibilityTests
         await receiver.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         using var sender = await listener.AcceptTcpClientAsync();
         var server = new RtspServer(0, true, "admin", "test");
+        RtspSdpTests.Prime(server);
         var session = new RtspSession(1, sender, server, true);
         session.Start();
         try
@@ -86,6 +87,7 @@ public class RtspNvrCompatibilityTests
         await receiver.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         using var sender = await listener.AcceptTcpClientAsync();
         var server = new RtspServer(0, false, "", "", audioCodec);
+        RtspSdpTests.Prime(server, codec);
         var session = new RtspSession(1, sender, server);
         session.Start();
         try

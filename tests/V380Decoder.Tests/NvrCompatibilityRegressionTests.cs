@@ -182,6 +182,7 @@ public class NvrCompatibilityRegressionTests
         await receiver.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, limit.Token);
         using var sender = await listener.AcceptTcpClientAsync(limit.Token);
         var server = new RtspServer(0, secure, User, Password);
+        RtspSdpTests.Prime(server);
         var session = new RtspSession(1, sender, server, secure);
         session.Start();
         try { await test(receiver.GetStream(), limit.Token); }

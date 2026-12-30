@@ -22,6 +22,7 @@ public class RtspStreamingTests
         await receiver.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         using var sender = await listener.AcceptTcpClientAsync();
         var server = new RtspServer(0, false, "", "");
+        RtspSdpTests.Prime(server, codec);
         var session = new RtspSession(1, sender, server);
         session.Start();
         var stream = receiver.GetStream();
@@ -105,10 +106,10 @@ public class RtspStreamingTests
         Assert.Contains("a=fmtp:97 sprop-vps=", hevcSdp);
         Assert.Contains(";sprop-sps=", hevcSdp);
         Assert.Contains(";sprop-pps=", hevcSdp);
-        server.PushVideo(new FrameData { Codec = VideoCodec.H264, RawType = 0, Payload = [0, 0, 1, 0x67, 0x64, 0, 0x1F, 0, 0, 1, 0x68, 0x55] });
+        RtspSdpTests.Prime(server, high: true);
         string h264Sdp = server.BuildSdp();
         Assert.Contains("a=rtpmap:96 H264/90000", h264Sdp);
-        Assert.Contains("profile-level-id=64001F", h264Sdp);
+        Assert.Contains("profile-level-id=64000A", h264Sdp);
         Assert.DoesNotContain("H265", h264Sdp);
     }
 
@@ -116,6 +117,7 @@ public class RtspStreamingTests
     public async Task SubscriberMetricsDistinguishIdleTcpVideoAndUdpAudio()
     {
         var server = new RtspServer(0, false, "", "");
+        RtspSdpTests.Prime(server);
         server.Start();
         try
         {

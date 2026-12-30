@@ -225,6 +225,7 @@ namespace V380Decoder.src
                 {
                     relayRefresh.SessionEnded(attempt.IsCancellationRequested);
                     monitoring.Disconnected();
+                    if (streaming) rtsp?.ResetForStreamDisconnect();
                     CloseStream();
                     lock (qualityLock) connectedQuality = null;
                 }

@@ -273,7 +273,7 @@ public class RtpJpegTests
     [Fact]
     public void NativeAndForcedRouteUseJpegWithoutEncoderButUnknownVariantDoesNot()
     {
-        var server = new RtspServer(0, false, "", "");
+        var server = new RtspServer(0, false, "", "") { SdpWaitTimeout = TimeSpan.FromMilliseconds(50) };
         try
         {
             server.PushVideo(Frame(Fixture()));
