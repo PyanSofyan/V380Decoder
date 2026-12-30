@@ -92,22 +92,35 @@ internal sealed class AacPayloadDecoder(byte[] aesKey)
     // Header/length validation is structural; FFmpeg validates coded content.
     internal static bool ValidAdts(ReadOnlySpan<byte> media) => CountAdts(media) > 0;
 
-    internal static int CountAdts(ReadOnlySpan<byte> media)
+    internal static int CountAdts(ReadOnlySpan<byte> media) => CountAdts(media, out _);
+
+    internal static int CountAdts(ReadOnlySpan<byte> media, out int rawBytes)
     {
+        rawBytes = 0;
         if (media.IsEmpty || media.Length > AudioPayloadDecoder.MaxMediaBytes) return 0;
-        int units = 0;
+        int units = 0, bytes = 0;
         while (!media.IsEmpty)
         {
-            if (++units > 16 || media.Length < 7 ||
-                media[0] != 0xff || (media[1] & 0xf6) != 0xf0 ||
-                (media[2] >> 6) != 1 || ((media[2] >> 2) & 15) != 11 ||
-                (((media[2] & 1) << 2) | (media[3] >> 6)) != 1 ||
-                (media[6] & 3) != 0) return 0;
-            int header = (media[1] & 1) != 0 ? 7 : 9;
-            int size = ((media[3] & 3) << 11) | (media[4] << 3) | (media[5] >> 5);
-            if (size <= header || size > media.Length) return 0;
+            if (++units > 16 || !TryReadAdtsHeader(media, out int header, out int size)) return 0;
+            bytes += size - header;
             media = media[size..];
         }
+        rawBytes = bytes;
         return units;
+    }
+
+    // Shared by validation and the RTP packetizer. A CRC-protected single
+    // raw_data_block uses a nine-byte header; CRC is not part of the AAC AU.
+    internal static bool TryReadAdtsHeader(ReadOnlySpan<byte> media, out int header, out int size)
+    {
+        header = size = 0;
+        if (media.Length < 7 ||
+            media[0] != 0xff || (media[1] & 0xf6) != 0xf0 ||
+            (media[2] >> 6) != 1 || ((media[2] >> 2) & 15) != 11 ||
+            (((media[2] & 1) << 2) | (media[3] >> 6)) != 1 ||
+            (media[6] & 3) != 0) return false;
+        header = (media[1] & 1) != 0 ? 7 : 9;
+        size = ((media[3] & 3) << 11) | (media[4] << 3) | (media[5] >> 5);
+        return size > header && size <= media.Length;
     }
 }

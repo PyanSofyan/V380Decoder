@@ -11,6 +11,7 @@ namespace V380Decoder.src
         public int Width, Height;
         public byte[] Payload;
         internal RtpJpeg JpegRtp;
+        internal bool AacAccessUnit; // raw AAC, without ADTS; produced by RtspServer
         public bool IsKeyframe => RawType is 0x00 or 0x28 or 0x09;
     }
 }

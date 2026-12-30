@@ -39,7 +39,7 @@ namespace V380Decoder.src
       var clock = ctx.Items[OnvifClock.ContextKey] as OnvifClock ?? new OnvifClock();
       var info = camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12);
       string media = OnvifMedia.Handle(request, ctx, info, rtspPort, camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma,
-        camera?.snapshotManager.IsAvailable ?? true, camera == null || (info.Codec == VideoCodec.Mjpeg ? FFmpegResolver.Current?.MjpegCompatibility == true : FFmpegResolver.Current?.H264Compatibility == true));
+        camera?.snapshotManager.IsAvailable ?? true, camera == null || (info.Codec == VideoCodec.Mjpeg ? FFmpegResolver.Current?.MjpegCompatibility == true : FFmpegResolver.Current?.H264Compatibility == true), camera?.AacBitrateKbps ?? 0);
       if (media != null)
       {
         if (XDocument.Parse(media).Descendants().Any(e => e.Name.LocalName == "Fault")) ctx.Response.StatusCode = 400;

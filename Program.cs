@@ -243,13 +243,15 @@ CONNECTION OPTIONS:
 OUTPUT OPTIONS:
   --output <type>        Output type: 'video', 'audio', or 'rtsp' (default: rtsp)
                          video - Raw H.264 video to stdout (pipe to ffplay)
-                         audio - Raw G.711 audio to stdout (pipe to ffplay)
+                         audio - Raw audio to stdout (pipe to ffplay)
                          rtsp  - RTSP stream server (default)
 
   --quality <sd|hd>     Requested camera quality: sd (0), hd (1, default).
 
   --audio-format <type>  Audio format: pcma (default), pcmu, pcm (16-bit PCM),
+                         aac (native AAC ADTS stdout / RFC 3640 RTSP),
                          or native (raw decrypted audio; --output audio only).
+                         AAC requires an AAC-LC ADTS camera; other audio is muted.
                          PCM RTSP uses L16 and requires ONVIF disabled.
 
   --rtsp-port <number>   RTSP server port when output=rtsp (default: 8554)

@@ -79,6 +79,8 @@ namespace V380Decoder.src
         private bool audioDisposed;
         private readonly AudioOutputFormat audioFormat;
         internal RtspAudioCodec StreamAudioCodec { get; }
+        private int aacBitrateKbps; // measured compressed AU bitrate; 0 until confirmed
+        internal int AacBitrateKbps => Volatile.Read(ref aacBitrateKbps);
         private byte? nativeOutputType;
         private VideoCodec? nativeVideoOutputCodec;
         private bool nativeVideoChangeLogged;
@@ -815,6 +817,7 @@ namespace V380Decoder.src
             {
                 audioPayloadDecoder.Reset();
                 aacPayloadDecoder.Reset();
+                Volatile.Write(ref aacBitrateKbps, 0);
                 StopAacWorker();
                 lastAudioType = null;
             }
@@ -847,6 +850,14 @@ namespace V380Decoder.src
                 }
                 AudioOutputFormat format = outputMode == OutputMode.Audio ? audioFormat :
                     RtspAudio.OutputFormat(rtsp?.AudioCodec ?? StreamAudioCodec);
+                // Explicit AAC is a fixed output contract. Do not feed another
+                // codec into a negotiated AAC stream or silently transcode it.
+                if (format == AudioOutputFormat.Aac && rawType != 0x18)
+                {
+                    monitoring.AudioSkipped();
+                    AudioDiagnostic("AAC output requires camera AAC-LC ADTS (0x18); audio muted, select pcma for other camera codecs");
+                    return;
+                }
                 byte[] payload;
                 bool changed = false;
                 bool success = rawType switch
@@ -860,7 +871,11 @@ namespace V380Decoder.src
                 {
                     monitoring.AudioSkipped();
                     var status = rawType == 0x18 ? aacPayloadDecoder.Status : audioPayloadDecoder.Status;
-                    if (rawType == 0x18 && status != AudioDecodeStatus.Duplicate) StopAacWorker();
+                    if (rawType == 0x18 && status != AudioDecodeStatus.Duplicate)
+                    {
+                        StopAacWorker();
+                        Volatile.Write(ref aacBitrateKbps, 0);
+                    }
                     if (status is not (AudioDecodeStatus.AwaitingConfirmation or AudioDecodeStatus.Duplicate))
                         AudioDiagnostic($"rejected type=0x{rawType:X2} reason={status} bytes={full?.Length ?? 0} " +
                             $"communicationVersion={communicationVersion}; supported: PCMA, mono IMA or AAC-LC ADTS at 8 kHz");
@@ -890,7 +905,18 @@ namespace V380Decoder.src
                         $"decrypt={decrypt} output={AudioOutput.Describe(format, rawType)}");
                 }
 
-                if (rawType == 0x18 && format != AudioOutputFormat.Native)
+                if (format == AudioOutputFormat.Aac)
+                {
+                    // Report the observed compressed bitrate to ONVIF, not
+                    // a hardcoded G.711 bitrate or the decrypted ADTS overhead.
+                    int count = AacPayloadDecoder.CountAdts(payload, out int rawBytes);
+                    if (count == 0) { monitoring.AudioSkipped(); return; }
+                    int measured = Math.Max(1, (rawBytes * 8 + count * 128 - 1) / (count * 128));
+                    int prior = AacBitrateKbps;
+                    Volatile.Write(ref aacBitrateKbps, prior == 0 ? measured : (prior * 7 + measured + 4) / 8);
+                }
+
+                if (rawType == 0x18 && format is not (AudioOutputFormat.Native or AudioOutputFormat.Aac))
                 {
                     if (changed) StopAacWorker();
                     if (aacWorker == null && Environment.TickCount64 >= nextAacStart)
@@ -950,8 +976,8 @@ namespace V380Decoder.src
                 return;
             }
 
-            // AAC is normalized into fixed-size PCM sample groups. RTP uses
-            // sample counts, not the original transport frame identity.
+            // RTP uses sample counts (or AAC access units), not the
+            // original transport frame identity.
             rtsp?.PushAudio(new FrameData
             {
                 RawType = rawType,

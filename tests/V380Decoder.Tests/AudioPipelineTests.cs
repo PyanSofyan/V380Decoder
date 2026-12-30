@@ -14,6 +14,7 @@ public class AudioPipelineTests
     [InlineData("PCM", AudioOutputFormat.Pcm)]
     [InlineData("PCMU", AudioOutputFormat.Pcmu)]
     [InlineData("native", AudioOutputFormat.Native)]
+    [InlineData("AAC", AudioOutputFormat.Aac)]
     public void ParsesAudioFormat(string value, AudioOutputFormat expected)
         => Assert.Equal(expected, AudioOutput.Parse(value));
 
@@ -87,6 +88,7 @@ public class AudioPipelineTests
     [InlineData(AudioOutputFormat.Pcma, RtspAudioCodec.Pcma)]
     [InlineData(AudioOutputFormat.Pcmu, RtspAudioCodec.Pcmu)]
     [InlineData(AudioOutputFormat.Pcm, RtspAudioCodec.L16)]
+    [InlineData(AudioOutputFormat.Aac, RtspAudioCodec.Aac)]
     public void AudioFormatMapsToRtspEncoding(AudioOutputFormat format, RtspAudioCodec codec) =>
         Assert.Equal(codec, RtspAudio.FromOutputFormat(format));
 
@@ -261,7 +263,7 @@ public class AudioPipelineTests
     private static V380Client Client(OutputMode mode, AudioOutputFormat format, RtspAudioCodec codec = RtspAudioCodec.Pcma) =>
         new("127.0.0.1", 8800, 1, "test", "test", SourceStream.Lan, mode, false, format, codec);
 
-    private static async Task Request(NetworkStream stream, string request, CancellationToken ct)
+    internal static async Task Request(NetworkStream stream, string request, CancellationToken ct)
     {
         await stream.WriteAsync(Encoding.ASCII.GetBytes(request), ct);
         var response = new List<byte>();
@@ -278,7 +280,7 @@ public class AudioPipelineTests
         Assert.StartsWith("RTSP/1.0 200 OK", Encoding.ASCII.GetString(response.ToArray()));
     }
 
-    private static async Task<(int channel, byte[] rtp)> ReadRtp(NetworkStream stream, CancellationToken ct)
+    internal static async Task<(int channel, byte[] rtp)> ReadRtp(NetworkStream stream, CancellationToken ct)
     {
         var header = new byte[4];
         await stream.ReadExactlyAsync(header.AsMemory(), ct);
