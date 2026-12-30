@@ -1,4 +1,6 @@
 import copy
+import contextlib
+import io
 from pathlib import Path
 import sys
 import unittest
@@ -30,6 +32,13 @@ class FakeDocker:
         self.fail = fail
         self.actions = []
         self.new_count = 0
+        self.images = {o["Image"]: {"Id": o["Image"],
+                                    "Config": {"Entrypoint": ["./V380Decoder"]}}
+                       for o in objects}
+        self.images.setdefault(NEW, {"Id": NEW, "Config": {"Entrypoint": ["./V380Decoder"]}})
+
+    def image(self, ident):
+        return copy.deepcopy(self.images[ident])
 
     def network(self, name):
         return {"Id": name if name.endswith("-id") else name + "-id",
@@ -98,6 +107,35 @@ class BuildTests(unittest.TestCase):
     def test_refresh_dependencies_also_bypasses_cache(self):
         self.assertEqual(r.build_args(Path("image-id"), True),
                          ("build", "--pull", "--no-cache", "--iidfile", "image-id", "."))
+
+
+class SourceTests(unittest.TestCase):
+    def check_origin(self, origin, expected=None):
+        directory = Path("/example/repo")
+        responses = [str(directory), origin, "main", ""]
+        with patch.object(r, "command", side_effect=responses):
+            return r.source_check(directory, expected)
+
+    def test_origin_inferred_from_original_or_fork(self):
+        for origin in ("https://github.com/PyanSofyan/V380Decoder",
+                       "https://github.com/AspirantDrago/V380Decoder.git",
+                       "git@github.com:AspirantDrago/V380Decoder.git",
+                       "ssh://git@github.com/AspirantDrago/V380Decoder"):
+            with self.subTest(origin=origin):
+                self.check_origin(origin)
+
+    def test_explicit_origin_override(self):
+        self.check_origin("https://github.com/owner/custom-name.git", "owner/custom-name")
+        with self.assertRaises(r.RecreateError):
+            self.check_origin("https://github.com/owner/V380Decoder", "different/V380Decoder")
+
+    def test_reject_unrelated_or_credential_bearing_origin(self):
+        for origin in ("https://github.com/owner/OtherProject",
+                       "https://user:private@github.com/owner/V380Decoder",
+                       "https://github.com.example.com/owner/V380Decoder"):
+            with self.subTest(origin=origin), self.assertRaises(r.RecreateError) as err:
+                self.check_origin(origin)
+            self.assertNotIn("private", str(err.exception))
 
 
 class ConfigTests(unittest.TestCase):
@@ -307,7 +345,7 @@ class TransactionTests(unittest.TestCase):
         backup = container("v380backup-0123456789abcdef-a")
         api = FakeDocker(self.a, self.b, unrelated, backup)
         image, selected = r.snapshot(api, "a")
-        self.assertEqual(image, OLD)
+        self.assertEqual(image, (OLD,))
         self.assertEqual([r.name_of(x) for x in selected], ["a", "b"])
         with self.assertRaises(r.RecreateError):
             r.snapshot(api, r.name_of(backup))
@@ -333,14 +371,129 @@ class TransactionTests(unittest.TestCase):
         git = Mock()
         with patch.object(r, "docker_socket", return_value="/var/run/docker.sock"), \
              patch.object(r, "DockerAPI", return_value=api), \
-             patch.object(r, "source_check", return_value=git), \
-             patch.dict(r.os.environ, {"V380_REFERENCE": "a"}), \
+             patch.dict(r.os.environ, {}, clear=True), \
              patch.object(sys, "argv", ["recreate_v380.py"]), \
-             patch.object(r, "apply") as apply:
+             patch.object(r, "apply") as apply, \
+             patch.object(r, "source_check", return_value=git) as check_source, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
             r.main()
+        check_source.assert_called_once_with(Path(r.__file__).resolve().parents[1], None)
         apply.assert_not_called()
         git.assert_not_called()
         self.assertEqual(api.actions, [])
+        self.assertIn("v380decoder:latest", output.getvalue())
+        self.assertIn("a (running", output.getvalue())
+        self.assertIn("b (running", output.getvalue())
+        self.assertIn("Repeat with --apply", output.getvalue())
+
+    def test_discover_multiple_images_ids_and_custom_names(self):
+        self.b["Image"] = NEW
+        self.b["Config"]["Image"] = NEW
+        self.b["State"].update(Status="exited", Running=False)
+        self.a["Config"]["Image"] = "custom-camera:old"
+        unrelated = container("v380_looks_like_camera")
+        unrelated["Image"] = "sha256:" + "c" * 64
+        backup = container("v380backup-0123456789abcdef-a")
+        api = FakeDocker(self.a, self.b, unrelated, backup)
+        api.images[OLD]["RepoTags"] = []
+        api.images[NEW]["RepoTags"] = ["custom:release"]
+        api.images[unrelated["Image"]]["Config"]["Entrypoint"] = ["sleep"]
+        with patch.object(api, "image", wraps=api.image) as inspect_image:
+            images, selected = r.snapshot(api)
+        self.assertEqual(images, (OLD, NEW))
+        self.assertEqual([r.name_of(obj) for obj in selected], ["a", "b"])
+        self.assertEqual(inspect_image.call_count, 3)
+
+    def test_missing_image_metadata_uses_saved_launch_config(self):
+        self.a["Config"]["Entrypoint"] = ["./V380Decoder"]
+        self.b["Config"]["Entrypoint"] = ["sleep"]
+        api = FakeDocker(self.a, self.b)
+        with patch.object(api, "image", side_effect=r.DockerError("GET", 404)):
+            images, selected = r.snapshot(api)
+        self.assertEqual(images, (OLD,))
+        self.assertEqual([r.name_of(obj) for obj in selected], ["a"])
+
+    def test_explicit_dry_run_is_identical_to_no_arguments(self):
+        api = FakeDocker(self.a, self.b)
+        outputs = []
+        for flags in ([], ["--dry-run"]):
+            with patch.object(r, "docker_socket", return_value="/var/run/docker.sock"), \
+                 patch.object(r, "DockerAPI", return_value=api), \
+                 patch.object(r, "source_check", return_value=Mock()), \
+                 patch.dict(r.os.environ, {}, clear=True), \
+                 patch.object(sys, "argv", ["recreate_v380.py", *flags]), \
+                 patch.object(r, "apply") as apply, \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                r.main()
+            apply.assert_not_called()
+            outputs.append(output.getvalue())
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(api.actions, [])
+
+    def test_recognized_launch_commands(self):
+        for command in (["./V380Decoder"], ["/app/V380Decoder"],
+                        ["dotnet", "V380Decoder.dll"], ["dotnet", "/app/V380Decoder.dll"]):
+            self.assertTrue(r.is_v380_image({"Config": {"Entrypoint": command}}))
+        self.assertTrue(r.is_v380_image({"Config": {"Entrypoint": ["dotnet"],
+                                                  "Cmd": ["V380Decoder.dll"]}}))
+        self.assertTrue(r.is_v380_image({"Config": {"Cmd": ["./V380Decoder"]}}))
+        for command in (["sh", "-c", "./V380Decoder"], ["dotnet", "Other.dll"],
+                        ["V380Decoder-test"], [], None):
+            self.assertFalse(r.is_v380_image({"Config": {"Entrypoint": command}}))
+
+    def test_no_matching_containers_fails_without_mutation(self):
+        api = FakeDocker(self.a)
+        api.images[OLD]["Config"]["Entrypoint"] = ["sleep"]
+        with self.assertRaisesRegex(r.RecreateError, "No V380Decoder containers found"):
+            r.snapshot(api)
+        self.assertEqual(api.actions, [])
+
+    def test_auto_selection_rejects_managed_container_before_mutation(self):
+        self.b["Config"]["Labels"] = {"com.docker.compose.project": "managed"}
+        api = FakeDocker(self.a, self.b)
+        with patch.object(r, "docker_socket", return_value="/var/run/docker.sock"), \
+             patch.object(r, "DockerAPI", return_value=api), \
+             patch.object(r, "source_check", return_value=Mock()), \
+             patch.dict(r.os.environ, {}, clear=True), \
+             patch.object(sys, "argv", ["recreate_v380.py", "--apply"]):
+            with self.assertRaisesRegex(r.RecreateError, "Compose/Swarm"):
+                r.main()
+        self.assertEqual(api.actions, [])
+
+    def test_mixed_image_update_skips_already_current(self):
+        self.b["Image"] = NEW
+        api = FakeDocker(self.a, self.b)
+        old, selected = r.snapshot(api)
+        def docker(*args):
+            if args[0] == "build":
+                Path(args[args.index("--iidfile") + 1]).write_text(NEW)
+        with patch.object(r, "update_source"), patch.object(r, "recreate", wraps=r.recreate) as recreate:
+            r.apply(api, Mock(), docker, old, selected, None, "v380decoder:latest", 0, False)
+        self.assertEqual([r.name_of(obj) for obj in recreate.call_args.args[1]], ["a"])
+        self.assertEqual(api.inspect("b")["Id"], self.b["Id"])
+        self.assertEqual(api.inspect("a")["Image"], NEW)
+        self.assertFalse(any(action[1] == self.b["Id"] for action in api.actions))
+
+    def test_unchanged_build_rechecks_selection_and_does_not_recreate(self):
+        api = FakeDocker(self.a)
+        old, selected = r.snapshot(api)
+        def docker(*args):
+            if args[0] == "build":
+                Path(args[args.index("--iidfile") + 1]).write_text(OLD)
+        with patch.object(r, "update_source"), patch.object(r, "snapshot", wraps=r.snapshot) as snap:
+            r.apply(api, Mock(), docker, old, selected, None, "v380decoder:latest", 0, False)
+        self.assertEqual(snap.call_count, 2)
+        self.assertEqual(api.actions, [])
+
+    def test_mixed_image_transaction_rolls_back_both(self):
+        self.b["Image"] = NEW
+        api = FakeDocker(self.a, self.b, fail="second-start")
+        _, selected = r.snapshot(api)
+        with self.assertRaises(r.RecreateError):
+            r.recreate(api, selected, "sha256:" + "d" * 64, 0, self.publish)
+        self.assert_restored(api)
+        for obj in (self.a, self.b):
+            self.assertEqual(api.inspect(r.name_of(obj))["Image"], obj["Image"])
 
     def test_context_overrides_host_and_no_remote_fallback(self):
         with patch.object(r, "command", return_value="ssh://example.invalid") as cmd:
