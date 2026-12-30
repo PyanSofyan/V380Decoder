@@ -80,7 +80,8 @@ internal sealed class RtspCameraClockDiagnostics
         activations++;
     }
 
-    internal void Rejected(CameraClockDiagnostic diagnostic, long now, bool wasActive)
+    // Returns whether the caller should emit the matching audio history.
+    internal bool Rejected(CameraClockDiagnostic diagnostic, long now, bool wasActive)
     {
         reasons[(int)diagnostic.Reason]++;
         lastRejection = diagnostic;
@@ -89,18 +90,19 @@ internal sealed class RtspCameraClockDiagnostics
             validationLosses++;
             lossReasons[(int)diagnostic.Reason]++;
             Fallback(diagnostic, now);
+            return true;
         }
-        else
+
+        trialRejections++;
+        // A misbehaving stream can reject every frame. Keep exact counts,
+        // but bound console output while trying to establish confidence.
+        if (!lastTrialLog.HasValue || now - lastTrialLog.Value >= TrialLogInterval)
         {
-            trialRejections++;
-            // A misbehaving stream can reject every frame. Keep exact counts,
-            // but bound console output while trying to establish confidence.
-            if (!lastTrialLog.HasValue || now - lastTrialLog.Value >= TrialLogInterval)
-            {
-                lastTrialLog = now;
-                Console.Error.WriteLine("[RTSP] timing=receipt (camera clock trial rejected) " + diagnostic.Describe());
-            }
+            lastTrialLog = now;
+            Console.Error.WriteLine("[RTSP] timing=receipt (camera clock trial rejected) " + diagnostic.Describe());
+            return true;
         }
+        return false;
     }
 
     internal void ExplicitReset(CameraClockReason reason, long now)

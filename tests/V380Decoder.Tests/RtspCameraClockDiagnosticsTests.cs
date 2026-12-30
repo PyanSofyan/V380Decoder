@@ -85,6 +85,7 @@ public class RtspCameraClockDiagnosticsTests
         Assert.Equal("reason=AudioCadence track=audio observed_ms=208.125 limit_ms=200" +
             " audio_samples=505 audio_duration_ms=63.125 source_delta_ms=40" +
             " receipt_delta_ms=44 audio_lead_before_ms=185", diagnostic.Describe());
+        Assert.EndsWith("505,63.125,40,44,185,208.125,camera,AudioCadence", clock.DescribeAudioHistory());
     }
 
     [Fact]
@@ -128,6 +129,52 @@ public class RtspCameraClockDiagnosticsTests
             " audio_samples=505 audio_duration_ms=63.125" +
             $" source_delta_ms={delta} receipt_delta_ms=40 audio_lead_before_ms=23.125",
             diagnostic.Describe());
+        Assert.EndsWith($"505,63.125,{delta},40,23.125,na,camera,NonIncreasing",
+            clock.DescribeAudioHistory());
+    }
+
+    [Fact]
+    public void AudioHistoryRetainsAdjacentObservationsAcrossAudioAndVideoRejections()
+    {
+        var clock = Confirm();
+        clock.Map(false, Epoch + 2040, 2040 * Ms, 505);
+        clock.Map(false, Epoch + 2040, 2080 * Ms, 505);
+        Assert.False(clock.Active);
+        clock.Map(false, Epoch + 2070, 2100 * Ms, 505);
+        Assert.EndsWith("505,63.125,0,40,23.125,na,camera,NonIncreasing;" +
+            "505,63.125,30,20,0,33.125,receipt,None", clock.DescribeAudioHistory());
+
+        clock = Confirm();
+        clock.Map(true, Epoch + 2000, 2040 * Ms);
+        Assert.False(clock.Active);
+        clock.Map(false, Epoch + 2040, 2040 * Ms, 320);
+        // Audio deltas remain available even though a video rejection reset
+        // the validator's audio track and no audio cadence was evaluated.
+        Assert.EndsWith("320,40,40,40,0,na,receipt,None", clock.DescribeAudioHistory());
+        Assert.DoesNotContain(Epoch.ToString(), clock.DescribeAudioHistory());
+
+        clock.Reset();
+        Assert.Null(clock.DescribeAudioHistory());
+        clock.Map(false, Epoch + 5000, 5000 * Ms, 320);
+        Assert.EndsWith("320,40,na,na,0,na,receipt,None", clock.DescribeAudioHistory());
+    }
+
+    [Fact]
+    public void RejectedHistoryLoggingSharesExistingTrialRateLimit()
+    {
+        var diagnostics = new RtspCameraClockDiagnostics();
+        var reason = new CameraClockDiagnostic(CameraClockReason.AudioCadence, false, 210, 200);
+        Assert.True(diagnostics.Rejected(reason, 0, false));
+        Assert.False(diagnostics.Rejected(reason, 14999 * Ms, false));
+        Assert.True(diagnostics.Rejected(reason, 15000 * Ms, false));
+        diagnostics.Activated(15001 * Ms);
+        // A genuine validation loss is logged even inside the trial limit.
+        Assert.True(diagnostics.Rejected(reason, 15002 * Ms, true));
+        Assert.False(diagnostics.Rejected(reason, 15003 * Ms, false));
+        var snapshot = diagnostics.Snapshot(15003 * Ms, false);
+        Assert.Equal(4, snapshot.TrialRejections);
+        Assert.Equal(1, snapshot.ValidationLosses);
+        Assert.Equal(5, snapshot.Count(CameraClockReason.AudioCadence));
     }
 
     [Fact]

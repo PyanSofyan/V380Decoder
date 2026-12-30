@@ -162,7 +162,19 @@ block; for `NonIncreasing`, it is the source timestamp delta, and cadence
 is not updated. The audio cadence limit and initial source/receipt rate
 error limit are separate constants, both currently 200 ms.
 Trial-rejection logs are rate-limited to one per 15 seconds, but all rejected
-observations are counted. The authenticated metrics API and Zabbix template
+observations are counted. Each automatic validation-loss or logged trial
+rejection also emits a single `timing=audio-clock-history` line when audio
+observations are available. It contains at most the last 32 decoded audio
+blocks, oldest first, as semicolon-separated rows with the column names
+provided in the line. Source and receipt deltas are relative to the preceding
+observed audio block, even across automatic validation resets. The lead fields
+reflect the validator before and after the cadence calculation; `na` marks
+an unavailable delta or a cadence calculation that was not performed. The
+mode before processing and the result (rejection reason or `None`) identify
+which observations were accepted, rejected, or part of a validation trial.
+The diagnostic ring is cleared on explicit source resets and is populated
+only while the experimental clock is being evaluated. It does not retain
+audio payloads or add playback buffering. The authenticated metrics API and Zabbix template
 expose mode, cumulative active/elapsed time, active share, activations,
 fallbacks, validation losses, trial rejections, last reasons and per-reason
 counters. This instrumentation does not change validation thresholds or RTP

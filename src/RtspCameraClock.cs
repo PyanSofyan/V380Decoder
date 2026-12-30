@@ -16,7 +16,7 @@ internal sealed class RtspCameraClock
     private const long MaxBehind = 500 * Ms;
     private const long MaxAhead = 100 * Ms;
     // Bound subtraction and multiplication even for arbitrary wire values.
-    private const ulong MaxRelativeMs = 365UL * 24 * 3600 * 1000;
+    internal const ulong MaxRelativeMs = 365UL * 24 * 3600 * 1000;
 
     private struct Track
     {
@@ -30,12 +30,21 @@ internal sealed class RtspCameraClock
     }
 
     private Track video, audio;
+    private readonly RtspAudioClockHistory audioHistory = new();
     private ulong origin;
     private long offset;
     internal bool Active { get; private set; }
     internal CameraClockDiagnostic LastRejection { get; private set; }
 
     internal void Reset()
+    {
+        ResetValidation();
+        audioHistory.Clear();
+    }
+
+    // An automatic rejection starts a new validation trial, but the history
+    // remains continuous until the media source itself is explicitly reset.
+    private void ResetValidation()
     {
         video = audio = default;
         origin = 0;
@@ -49,12 +58,28 @@ internal sealed class RtspCameraClock
 
     internal long Map(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples = 0)
     {
+        if (isVideo || audioSamples == 0)
+            return MapCore(isVideo, sourceMs, receipt, audioSamples, out _);
+
+        long leadBefore = audio.AudioLead;
+        bool wasActive = Active;
+        long mapped = MapCore(false, sourceMs, receipt, audioSamples, out long? leadAfter);
+        audioHistory.Add(sourceMs, receipt, audioSamples, AudioDurationTicks(audioSamples),
+            leadBefore, leadAfter, wasActive, LastRejection.Reason);
+        return mapped;
+    }
+
+    internal string DescribeAudioHistory() => audioHistory.Count == 0 ? null : audioHistory.Describe();
+
+    private long MapCore(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples, out long? leadAfter)
+    {
+        leadAfter = null;
         // Missing/unsupported timestamps invalidate both tracks. Never use
         // a clock that is confirmed by only one track for A/V synchronization.
         LastRejection = default;
         if (sourceMs is null or 0)
         {
-            Reset();
+            ResetValidation();
             LastRejection = new(sourceMs.HasValue ? CameraClockReason.ZeroTimestamp :
                 CameraClockReason.MissingTimestamp, isVideo);
             return receipt;
@@ -118,6 +143,7 @@ internal sealed class RtspCameraClock
             long sourceDelta = source - current.LastSource;
             long leadBefore = current.AudioLead;
             current.AudioLead = Math.Max(0, leadBefore + duration - sourceDelta);
+            leadAfter = current.AudioLead;
             if (current.AudioLead > MaxAudioCadenceError)
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead,
@@ -172,7 +198,7 @@ internal sealed class RtspCameraClock
 
     private long Restart(bool isVideo, ulong raw, long receipt, CameraClockDiagnostic diagnostic)
     {
-        Reset();
+        ResetValidation();
         LastRejection = diagnostic;
         origin = raw;
         ref Track current = ref (isVideo ? ref video : ref audio);
