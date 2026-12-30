@@ -190,6 +190,7 @@ public class RtpAacTests
             Assert.True(RtpAac.TrySplitAdts(AacAudioTests.Adts, out var units));
             ushort sequence = 0;
             uint clock = 0;
+            uint? start = null;
             async Task Check(byte[] au)
             {
                 var received = new List<byte>();
@@ -202,7 +203,9 @@ public class RtpAacTests
                     {
                         Assert.Equal(99, p[1] & 127);
                         Assert.Equal(sequence, BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(2)));
-                        Assert.Equal(clock, BinaryPrimitives.ReadUInt32BigEndian(p.AsSpan(4)));
+                        uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(p.AsSpan(4));
+                        start ??= timestamp;
+                        Assert.Equal(clock, unchecked(timestamp - start.Value));
                         Assert.Equal(16, BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(12)));
                         Assert.Equal(au.Length << 3, BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(14)));
                         Assert.InRange(p.Length, 17, 1212);
@@ -248,7 +251,7 @@ public class RtpAacTests
         var queue = new RtspMediaQueue();
         for (int i = 0; i <= RtspMediaQueue.MaxFrames; i++)
             Assert.True(queue.TryEnqueue(new FrameData { Payload = [1], AacAccessUnit = true },
-                false, RtpAac.SamplesPerAccessUnit));
+                false, (uint)i * RtpAac.SamplesPerAccessUnit));
         Assert.Equal((0L, 1L), queue.DropCounts);
         Assert.True(queue.TryTake(out var item));
         Assert.Equal(1024u, item.Timestamp);

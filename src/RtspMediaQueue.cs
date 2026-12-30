@@ -16,10 +16,6 @@ internal sealed class RtspMediaQueue
     private volatile bool stopped;
     private long droppedVideo, droppedAudio;
 
-    // Synthetic per-track clocks are advanced on publication, not transmission.
-    // Evicted frames still occupy their original time on the RTP timeline.
-    private uint videoClock, audioClock;
-
     internal bool Stopped => stopped;
 
     internal (long Video, long Audio) DropCounts
@@ -27,24 +23,12 @@ internal sealed class RtspMediaQueue
         get { lock (gate) return (droppedVideo, droppedAudio); }
     }
 
-    internal bool TryEnqueue(FrameData frame, bool video, uint duration)
+    internal bool TryEnqueue(FrameData frame, bool video, uint timestamp)
     {
-        if (frame?.Payload == null || frame.Payload.Length == 0 || duration == 0) return false;
+        if (frame?.Payload == null || frame.Payload.Length == 0) return false;
         lock (gate)
         {
             if (stopped) return false;
-
-            uint timestamp;
-            if (video)
-            {
-                videoClock = unchecked(videoClock + duration);
-                timestamp = videoClock;
-            }
-            else
-            {
-                timestamp = audioClock;
-                audioClock = unchecked(audioClock + duration);
-            }
 
             // An unqueueable frame must not evict otherwise usable media.
             if (frame.Payload.Length > MaxBytes)
@@ -70,25 +54,31 @@ internal sealed class RtspMediaQueue
         }
     }
 
-    // A native JPEG session can encounter a frame valid for HTTP but not
-    // representable in RFC 2435. Account for the skipped source frame so
-    // the next packet keeps its original place on the synthetic timeline.
-    internal void SkipVideo(uint duration)
+    // Source timestamps are assigned before fan-out, including skipped frames.
+    internal void SkipVideo()
     {
-        if (duration == 0) return;
         lock (gate)
         {
-            if (stopped) return;
-            videoClock = unchecked(videoClock + duration);
-            droppedVideo++;
+            if (!stopped) droppedVideo++;
         }
     }
 
-    internal bool TryTake(out Item item)
+    internal bool TryTake(out Item item) => TryTake(out item, Timeout.Infinite);
+
+    // Timeouts let the existing isolated sender service RTCP even during a
+    // media gap. No new socket-writing threads and no producer-side I/O.
+    internal bool TryTake(out Item item, int timeoutMs)
     {
         lock (gate)
         {
-            while (!stopped && pending.Count == 0) Monitor.Wait(gate);
+            while (!stopped && pending.Count == 0)
+            {
+                if (!Monitor.Wait(gate, timeoutMs))
+                {
+                    item = default;
+                    return false;
+                }
+            }
             if (stopped)
             {
                 item = default;

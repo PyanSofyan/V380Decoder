@@ -732,6 +732,7 @@ namespace V380Decoder.src
             RtspServer rtsp,
             Stream stdout)
         {
+            long receivedAt = Stopwatch.GetTimestamp();
             if (full.Length <= 16)
             {
                 monitoring.VideoDecodeError();
@@ -807,7 +808,7 @@ namespace V380Decoder.src
             }
             else if (outputMode == OutputMode.Rtsp)
             {
-                rtsp?.PushVideo(frame);
+                rtsp?.PushVideo(frame, receivedAt);
             }
         }
 
@@ -840,6 +841,7 @@ namespace V380Decoder.src
             Stream stdout)
         {
             if (outputMode == OutputMode.Video) return;
+            long receivedAt = Stopwatch.GetTimestamp();
             lock (audioGate)
             {
                 if (audioDisposed) return;
@@ -923,7 +925,7 @@ namespace V380Decoder.src
                     {
                         nextAacStart = Environment.TickCount64 + 5000;
                         AacPcmDecoder worker = null;
-                        worker = new AacPcmDecoder(pcm =>
+                        worker = new AacPcmDecoder((pcm, sourceTime) =>
                         {
                             lock (audioGate)
                             {
@@ -931,7 +933,7 @@ namespace V380Decoder.src
                                 // the new connection or a different audio codec.
                                 if (audioDisposed || aacWorker != worker) return;
                                 PublishAudio(0x18, null, AacPcmDecoder.ConvertPcm(pcm, format),
-                                    format, outputMode, rtsp, stdout);
+                                    format, outputMode, rtsp, stdout, sourceTime);
                             }
                         });
                         aacWorker = worker;
@@ -941,7 +943,7 @@ namespace V380Decoder.src
                         monitoring.AudioSkipped();
                         return;
                     }
-                    if (!aacWorker.TryWrite(payload))
+                    if (!aacWorker.TryWrite(payload, receivedAt))
                     {
                         monitoring.AudioSkipped();
                         AudioDiagnostic("AAC decoder unavailable, stopped or overloaded; audio muted until retry (FFmpeg AAC decoding required)");
@@ -952,7 +954,7 @@ namespace V380Decoder.src
                     return;
                 }
 
-                PublishAudio(rawType, full, payload, format, outputMode, rtsp, stdout);
+                PublishAudio(rawType, full, payload, format, outputMode, rtsp, stdout, receivedAt);
             }
         }
 
@@ -964,7 +966,7 @@ namespace V380Decoder.src
         }
 
         private void PublishAudio(byte rawType, byte[] full, byte[] payload,
-            AudioOutputFormat format, OutputMode outputMode, RtspServer rtsp, Stream stdout)
+            AudioOutputFormat format, OutputMode outputMode, RtspServer rtsp, Stream stdout, long receivedAt)
         {
             monitoring.AudioDecoded(payload.Length, CameraMonitoring.AudioCodecName(rawType, format));
 
@@ -986,7 +988,7 @@ namespace V380Decoder.src
                 FrameRate = full == null ? (ushort)0 : ReadUInt16LE(full, 6),
                 Timestamp = full == null ? 0 : ReadUInt64LE(full, 8),
                 Payload = payload
-            });
+            }, receivedAt);
         }
 
         private void RecordSessionFrame()

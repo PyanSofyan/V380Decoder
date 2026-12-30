@@ -18,13 +18,13 @@ public class RtspClientIsolationTests
         int pairs = RtspMediaQueue.MaxFrames / 2;
         for (int i = 0; i < pairs; i++)
         {
-            Assert.True(queue.TryEnqueue(video, true, 3600));
-            Assert.True(queue.TryEnqueue(audio, false, 160));
+            Assert.True(queue.TryEnqueue(video, true, (uint)(i + 1) * 3600));
+            Assert.True(queue.TryEnqueue(audio, false, (uint)i * 160));
         }
         var newestVideo = new FrameData { Payload = [3] };
         var newestAudio = new FrameData { Payload = [4] };
-        Assert.True(queue.TryEnqueue(newestVideo, true, 3600));
-        Assert.True(queue.TryEnqueue(newestAudio, false, 160));
+        Assert.True(queue.TryEnqueue(newestVideo, true, (uint)(pairs + 1) * 3600));
+        Assert.True(queue.TryEnqueue(newestAudio, false, (uint)pairs * 160));
         Assert.Equal((1L, 1L), queue.DropCounts);
         Assert.False(queue.Stopped);
 
@@ -41,7 +41,7 @@ public class RtspClientIsolationTests
             Assert.Equal((uint)i * 160, a.Timestamp);
         }
 
-        Assert.True(queue.TryEnqueue(video, true, 3600));
+        Assert.True(queue.TryEnqueue(video, true, (uint)(pairs + 2) * 3600));
         Assert.True(queue.TryTake(out var later));
         Assert.Equal((uint)(pairs + 2) * 3600, later.Timestamp);
     }
@@ -53,12 +53,12 @@ public class RtspClientIsolationTests
         var frame = new FrameData { Payload = new byte[1024 * 1024] };
         int capacity = RtspMediaQueue.MaxBytes / frame.Payload.Length;
         for (int i = 0; i < capacity; i++)
-            Assert.True(queue.TryEnqueue(frame, true, 3600));
+            Assert.True(queue.TryEnqueue(frame, true, (uint)(i + 1) * 3600));
         Assert.True(queue.TryTake(out var first));
         Assert.Equal(3600u, first.Timestamp);
-        Assert.True(queue.TryEnqueue(frame, true, 3600));
+        Assert.True(queue.TryEnqueue(frame, true, (uint)(capacity + 1) * 3600));
         var latest = new FrameData { Payload = [1] };
-        Assert.True(queue.TryEnqueue(latest, false, 160));
+        Assert.True(queue.TryEnqueue(latest, false, 0));
         Assert.Equal((1L, 0L), queue.DropCounts);
         Assert.False(queue.Stopped);
         for (int i = 3; i <= capacity + 1; i++)
@@ -72,13 +72,13 @@ public class RtspClientIsolationTests
     }
 
     [Fact]
-    public void OversizedFramePreservesPendingMediaAndAdvancesItsClock()
+    public void OversizedFramePreservesPendingMediaAndTimestampGap()
     {
         var queue = new RtspMediaQueue();
         var frame = new FrameData { Payload = [1] };
         Assert.True(queue.TryEnqueue(frame, true, 3600));
-        Assert.False(queue.TryEnqueue(new FrameData { Payload = new byte[RtspMediaQueue.MaxBytes + 1] }, true, 3600));
-        Assert.True(queue.TryEnqueue(frame, true, 3600));
+        Assert.False(queue.TryEnqueue(new FrameData { Payload = new byte[RtspMediaQueue.MaxBytes + 1] }, true, 7200));
+        Assert.True(queue.TryEnqueue(frame, true, 10800));
         Assert.Equal((1L, 0L), queue.DropCounts);
         Assert.True(queue.TryTake(out var before));
         Assert.Equal(3600u, before.Timestamp);
@@ -88,15 +88,15 @@ public class RtspClientIsolationTests
     }
 
     [Fact]
-    public void QueueClockWrapsModulo32Bits()
+    public void QueuePreservesTimestampsAcross32BitWrap()
     {
         var queue = new RtspMediaQueue();
         var frame = new FrameData { Payload = [1] };
         Assert.True(queue.TryEnqueue(frame, true, uint.MaxValue));
+        Assert.True(queue.TryEnqueue(frame, false, 0));
+        Assert.True(queue.TryEnqueue(frame, true, 3599));
         Assert.True(queue.TryEnqueue(frame, false, uint.MaxValue));
-        Assert.True(queue.TryEnqueue(frame, true, 3600));
-        Assert.True(queue.TryEnqueue(frame, false, 160));
-        Assert.True(queue.TryEnqueue(frame, false, 160));
+        Assert.True(queue.TryEnqueue(frame, false, 159));
         Assert.True(queue.TryTake(out var v1));
         Assert.Equal(uint.MaxValue, v1.Timestamp);
         Assert.True(queue.TryTake(out var a1));
@@ -191,7 +191,7 @@ public class RtspClientIsolationTests
             await Request(stream, "PLAY rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n", ct);
             // Start a frame larger than both socket buffers, then stop reading.
             var large = Frame(512 * 1024, codec);
-            session.PushVideo(large);
+            session.PushVideo(large, 3600);
             var (channel, rtp) = await ReadRtp(stream, ct);
             Assert.Equal(6, channel);
             Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
@@ -210,10 +210,10 @@ public class RtspClientIsolationTests
             }).ToArray();
             await Task.Run(() =>
             {
-                foreach (var frame in updates)
+                for (int i = 0; i < updates.Length; i++)
                 {
-                    session.PushVideo(frame);
-                    session.PushAudio(sound);
+                    session.PushVideo(updates[i], (uint)(i + 2) * 3600);
+                    session.PushAudio(sound, (uint)i * 200);
                 }
             }).WaitAsync(TimeSpan.FromSeconds(2));
             Assert.True(session.SubscriberMetrics().Playing);
@@ -256,7 +256,7 @@ public class RtspClientIsolationTests
             }
             Assert.True(session.SubscriberMetrics().Playing);
             await Request(stream, "GET_PARAMETER rtsp://localhost/live RTSP/1.0\r\nCSeq: 5\r\n\r\n", ct);
-            session.PushVideo(Frame(32, codec, key: false));
+            session.PushVideo(Frame(32, codec, key: false), (uint)(count + 2) * 3600);
             (channel, rtp) = await ReadRtp(stream, ct);
             Assert.Equal(6, channel);
             Assert.Equal(seq, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
@@ -301,7 +301,7 @@ public class RtspClientIsolationTests
                     server.PushVideo(frame);
                     server.PushAudio(sound);
                 }).WaitAsync(TimeSpan.FromSeconds(2));
-                timestamp += 3600;
+                uint previous = timestamp;
                 int received = 0;
                 do
                 {
@@ -309,7 +309,13 @@ public class RtspClientIsolationTests
                     Assert.Equal(6, channel);
                     Assert.Equal(96, rtp[1] & 127);
                     Assert.Equal(sequence++, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
-                    Assert.Equal(timestamp, BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4)));
+                    uint current = BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4));
+                    if (received == 0)
+                    {
+                        timestamp = current;
+                        if (i > 0) Assert.True(unchecked((int)(timestamp - previous)) > 0);
+                    }
+                    Assert.Equal(timestamp, current);
                     Assert.Equal(28, rtp[12] & 31);
                     received += rtp.Length - 14;
                     if ((rtp[1] & 128) != 0) break;
@@ -318,9 +324,10 @@ public class RtspClientIsolationTests
                 var datagram = (await audio.ReceiveAsync(ct)).Buffer;
                 Assert.Equal(8, datagram[1]);
                 Assert.Equal((ushort)i, BinaryPrimitives.ReadUInt16BigEndian(datagram.AsSpan(2)));
-                Assert.Equal(audioTimestamp, BinaryPrimitives.ReadUInt32BigEndian(datagram.AsSpan(4)));
+                uint currentAudio = BinaryPrimitives.ReadUInt32BigEndian(datagram.AsSpan(4));
+                if (i > 0) Assert.True(unchecked((int)(currentAudio - audioTimestamp)) >= 160);
+                audioTimestamp = currentAudio;
                 Assert.Equal(sound.Payload, datagram[12..]);
-                audioTimestamp += 160;
                 if (server.GetSubscriberMetrics().Total == 2) break;
             }
 
@@ -342,10 +349,10 @@ public class RtspClientIsolationTests
             var (newChannel, newPacket) = await ReadRtp(reconnected.GetStream(), ct);
             Assert.Equal(6, fastChannel);
             Assert.Equal(sequence, BinaryPrimitives.ReadUInt16BigEndian(fastPacket.AsSpan(2)));
-            Assert.Equal(timestamp + 3600, BinaryPrimitives.ReadUInt32BigEndian(fastPacket.AsSpan(4)));
+            Assert.True(unchecked((int)(BinaryPrimitives.ReadUInt32BigEndian(fastPacket.AsSpan(4)) - timestamp)) > 0);
             Assert.Equal(2, newChannel);
             Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16BigEndian(newPacket.AsSpan(2)));
-            Assert.Equal(3600u, BinaryPrimitives.ReadUInt32BigEndian(newPacket.AsSpan(4)));
+            Assert.Equal(BinaryPrimitives.ReadUInt32BigEndian(fastPacket.AsSpan(4)), BinaryPrimitives.ReadUInt32BigEndian(newPacket.AsSpan(4)));
             await Request(reconnected.GetStream(), "TEARDOWN rtsp://localhost/live RTSP/1.0\r\nCSeq: 4\r\n\r\n", ct);
             // Closing a playing session must release its waiting sender.
             while (server.GetSubscriberMetrics().Total != 2)
@@ -376,28 +383,9 @@ public class RtspClientIsolationTests
         await Request(stream, "OPTIONS rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n", ct);
     }
 
-    private static async Task Request(NetworkStream stream, string request, CancellationToken ct)
-    {
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(request), ct);
-        var header = new List<byte>();
-        byte[] one = new byte[1];
-        while (true)
-        {
-            await stream.ReadExactlyAsync(one, ct);
-            header.Add(one[0]);
-            Assert.True(header.Count < 16384);
-            if (header.Count >= 4 && header.TakeLast(4).SequenceEqual(new byte[] { 13, 10, 13, 10 })) break;
-        }
-        Assert.StartsWith("RTSP/1.0 200", Encoding.ASCII.GetString(header.ToArray()));
-    }
+    private static Task Request(NetworkStream stream, string request, CancellationToken ct) =>
+        AudioPipelineTests.Request(stream, request, ct);
 
-    private static async Task<(int Channel, byte[] Rtp)> ReadRtp(NetworkStream stream, CancellationToken ct)
-    {
-        byte[] header = new byte[4];
-        await stream.ReadExactlyAsync(header, ct);
-        Assert.Equal(0x24, header[0]);
-        byte[] rtp = new byte[BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2))];
-        await stream.ReadExactlyAsync(rtp, ct);
-        return (header[1], rtp);
-    }
+    private static Task<(int Channel, byte[] Rtp)> ReadRtp(NetworkStream stream, CancellationToken ct) =>
+        AudioPipelineTests.ReadRtp(stream, ct);
 }

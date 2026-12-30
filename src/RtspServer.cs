@@ -19,6 +19,7 @@ namespace V380Decoder.src
         // concurrent set of active sessions
         private readonly ConcurrentDictionary<int, RtspSession> sessions = new();
         private int nextId;
+        internal RtspMediaClock MediaClock { get; init; } = new();
 
         // Codec parameter sets used in SDP.
         private byte[] cachedVps, cachedSps, cachedPps;
@@ -134,7 +135,11 @@ namespace V380Decoder.src
         }
 
         internal void ResetForQualityChange() => ResetVideo(true);
-        internal void ResetForStreamDisconnect() => ResetVideo(false);
+        internal void ResetForStreamDisconnect()
+        {
+            MediaClock.AudioDiscontinuity();
+            ResetVideo(false);
+        }
 
         private void ResetVideo(bool qualityChange)
         {
@@ -160,8 +165,11 @@ namespace V380Decoder.src
         }
 
         // Called from main receive loop for every complete video frame
-        public void PushVideo(FrameData f)
+        public void PushVideo(FrameData f) => PushVideo(f, MediaClock.Now);
+
+        internal void PushVideo(FrameData f, long receivedAt)
         {
+            uint timestamp = MediaClock.VideoTimestamp(receivedAt);
             if (f.Codec == VideoCodec.Mjpeg)
                 RtpJpeg.TryParse(f.Payload, out f.JpegRtp);
             bool changed, pending;
@@ -203,16 +211,18 @@ namespace V380Decoder.src
                 {
                     if (s.WantsNativeJpeg)
                     {
-                        if (f.JpegRtp != null) s.PushVideo(f);
-                        else s.SkipJpegFrame(f);
+                        if (f.JpegRtp != null) s.PushVideo(f, timestamp);
+                        else s.SkipJpegFrame();
                     }
                 }
-                else if (!s.WantsConversion && !s.WantsNativeJpeg) s.PushVideo(f);
+                else if (!s.WantsConversion && !s.WantsNativeJpeg) s.PushVideo(f, timestamp);
             }
         }
 
         // Called from main receive loop for every complete audio frame
-        public void PushAudio(FrameData f)
+        public void PushAudio(FrameData f) => PushAudio(f, MediaClock.Now);
+
+        internal void PushAudio(FrameData f, long receivedAt)
         {
             lock (sdpLock) if (waitingForQualityVideo) return;
             if (AudioCodec == RtspAudioCodec.Aac)
@@ -222,14 +232,19 @@ namespace V380Decoder.src
                 // Only structurally validated ADTS from camera type 0x18 may
                 // reach the AAC track. Never label PCM/G.711 as MPEG4-GENERIC.
                 if (f?.RawType != 0x18 || !RtpAac.TrySplitAdts(f.Payload, out var units)) return;
+                uint timestamp = MediaClock.AudioTimestamp((uint)units.Length * RtpAac.SamplesPerAccessUnit, receivedAt);
                 foreach (byte[] unit in units)
                 {
                     var frame = new FrameData { RawType = 0x18, Payload = unit, AacAccessUnit = true };
-                    foreach (var s in sessions.Values) s.PushAudio(frame);
+                    foreach (var s in sessions.Values) s.PushAudio(frame, timestamp);
+                    timestamp = unchecked(timestamp + RtpAac.SamplesPerAccessUnit);
                 }
                 return;
             }
-            foreach (var s in sessions.Values) s.PushAudio(f);
+            int bytesPerSample = RtspAudio.BytesPerSample(AudioCodec);
+            if (f?.Payload == null || f.Payload.Length == 0 || f.Payload.Length % bytesPerSample != 0 || f.AacAccessUnit) return;
+            uint audioTimestamp = MediaClock.AudioTimestamp((uint)(f.Payload.Length / bytesPerSample), receivedAt);
+            foreach (var s in sessions.Values) s.PushAudio(f, audioTimestamp);
         }
 
         // ── codec parameter set extraction ──────────────────────
@@ -369,8 +384,9 @@ namespace V380Decoder.src
                         {
                             if (!ReferenceEquals(Volatile.Read(ref compatibilitySdp), cache)) return;
                             cache.CacheParameterSets(frame);
+                            uint timestamp = MediaClock.VideoTimestamp(MediaClock.Now, compatibility: true);
                             foreach (var session in sessions.Values)
-                                if (session.WantsConversion) session.PushVideo(frame);
+                                if (session.WantsConversion) session.PushVideo(frame, timestamp);
                         });
                         FrameData key;
                         lock (sdpLock) key = lastKeyframe;

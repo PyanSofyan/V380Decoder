@@ -158,6 +158,7 @@ public class AudioPipelineTests
                 _ => ImaAdpcm.DecodeToPcm(block, bigEndian: true)
             };
             uint clock = 0; ushort sequence = 0;
+            uint? start = null;
             void Feed(uint id) => client.HandleAudioFrame(0x16, AudioPayloadDecoderTests.WithId(packet, id),
                 true, OutputMode.Rtsp, server, null);
 
@@ -185,7 +186,9 @@ public class AudioPipelineTests
                     Assert.Equal(pt, rtp[1] & 127);
                     Assert.Equal(0, (rtp.Length - 12) % bytesPerSample);
                     Assert.Equal(sequence++, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
-                    Assert.Equal(clock, BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4)));
+                    uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4));
+                    start ??= timestamp;
+                    Assert.Equal(clock, unchecked(timestamp - start.Value));
                     received.AddRange(rtp[12..]);
                     clock += (uint)((rtp.Length - 12) / bytesPerSample);
                 }
@@ -240,6 +243,7 @@ public class AudioPipelineTests
                     true, OutputMode.Rtsp, server, null);
 
             uint clock = 0;
+            uint? start = null;
             ushort sequence = 0;
             while (clock < 4096)
             {
@@ -247,7 +251,9 @@ public class AudioPipelineTests
                 Assert.Equal(10, channel);
                 Assert.Equal(pt, rtp[1] & 127);
                 Assert.Equal(sequence++, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
-                Assert.Equal(clock, BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4)));
+                uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4));
+                start ??= timestamp;
+                Assert.Equal(clock, unchecked(timestamp - start.Value));
                 Assert.Equal(0, (rtp.Length - 12) % sampleBytes);
                 clock += (uint)((rtp.Length - 12) / sampleBytes);
             }
@@ -271,6 +277,13 @@ public class AudioPipelineTests
         while (true)
         {
             await stream.ReadExactlyAsync(one.AsMemory(), ct);
+            if (response.Count == 0 && one[0] == 0x24)
+            {
+                byte[] framing = new byte[3];
+                await stream.ReadExactlyAsync(framing, ct);
+                await stream.ReadExactlyAsync(new byte[BinaryPrimitives.ReadUInt16BigEndian(framing.AsSpan(1))], ct);
+                continue;
+            }
             response.Add(one[0]);
             int n = response.Count;
             Assert.True(n <= 16 * 1024);
@@ -282,11 +295,21 @@ public class AudioPipelineTests
 
     internal static async Task<(int channel, byte[] rtp)> ReadRtp(NetworkStream stream, CancellationToken ct)
     {
+        while (true)
+        {
+            var (channel, packet) = await ReadInterleaved(stream, ct);
+            if (packet.Length >= 28 && packet[0] == 0x80 && packet[1] == 200) continue;
+            return (channel, packet);
+        }
+    }
+
+    internal static async Task<(int channel, byte[] packet)> ReadInterleaved(NetworkStream stream, CancellationToken ct)
+    {
         var header = new byte[4];
         await stream.ReadExactlyAsync(header.AsMemory(), ct);
         Assert.Equal(0x24, header[0]);
-        var rtp = new byte[BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2))];
-        await stream.ReadExactlyAsync(rtp.AsMemory(), ct);
-        return (header[1], rtp);
+        var packet = new byte[BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2))];
+        await stream.ReadExactlyAsync(packet.AsMemory(), ct);
+        return (header[1], packet);
     }
 }

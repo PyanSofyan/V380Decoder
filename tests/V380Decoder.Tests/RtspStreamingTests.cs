@@ -38,7 +38,7 @@ public class RtspStreamingTests
             // A parameter set precedes the slice; only the final slice fragment marks the frame.
             byte[] parameter = codec == VideoCodec.H265 ? [0x40, 1, 0x55] : [0x68, 0x55];
             byte[] payload = [0, 0, 1, ..parameter, 0, 0, 0, 1, ..nal];
-            uint previousTimestamp = 0;
+            uint? previousTimestamp = null;
             ushort sequence = 0;
             foreach (ulong cameraTimestamp in new ulong[] { 1000, 1000, 1 })
             {
@@ -78,19 +78,22 @@ public class RtspStreamingTests
                     if ((rtp[1] & 0x80) != 0) break;
                 }
                 Assert.Equal(nal, reconstructed.ToArray());
-                Assert.Equal(previousTimestamp + 3600u, timestamp);
+                if (previousTimestamp.HasValue) Assert.True(unchecked((int)(timestamp - previousTimestamp.Value)) > 0);
                 previousTimestamp = timestamp;
             }
 
             session.PushAudio(new FrameData { Payload = new byte[200], Timestamp = 999 });
             session.PushAudio(new FrameData { Payload = new byte[160], Timestamp = 0 });
             session.PushAudio(new FrameData { Payload = new byte[505], Timestamp = 0 });
+            uint? audioStart = null;
             foreach (uint expected in new uint[] { 0, 160, 200, 360, 520, 680, 840 })
             {
                 var (channel, rtp) = await ReadPacket(stream);
                 Assert.Equal(10, channel);
                 Assert.Equal(8, rtp[1]);
-                Assert.Equal(expected, BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4)));
+                uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4));
+                audioStart ??= timestamp;
+                Assert.Equal(expected, unchecked(timestamp - audioStart.Value));
             }
         }
         finally { session.Close(); server.Dispose(); }
@@ -157,11 +160,7 @@ public class RtspStreamingTests
 
     private static async Task<(int channel, byte[] rtp)> ReadPacket(NetworkStream stream)
     {
-        var header = new byte[4];
-        await stream.ReadExactlyAsync(header).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(0x24, header[0]);
-        var rtp = new byte[BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2))];
-        await stream.ReadExactlyAsync(rtp).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        return (header[1], rtp);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        return await AudioPipelineTests.ReadRtp(stream, timeout.Token);
     }
 }
