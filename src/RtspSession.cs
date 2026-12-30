@@ -37,8 +37,12 @@ namespace V380Decoder.src
 
         // RTP state
         private ushort videoSeq, audioSeq;
-        private uint videoSsrc = (uint)new Random().Next();
-        private uint audioSsrc = (uint)new Random().Next();
+        private readonly uint videoSsrc = (uint)Random.Shared.NextInt64(0, 1L << 32);
+        private readonly uint audioSsrc;
+        private readonly RtcpSenderReport videoReport = new(), audioReport = new();
+        private readonly string rtcpCname = Guid.NewGuid().ToString("N") + "@v380decoder";
+        internal int InitialRtcpDelayMs { get; init; } = Random.Shared.Next(2000, 3001);
+        internal int RtcpIntervalMs { get; init; } = 5000;
 
         public event Action OnClose;
 
@@ -54,6 +58,7 @@ namespace V380Decoder.src
         {
             this.id = id; this.tcp = tcp; this.server = server;
             this.secure = secure;
+            do { audioSsrc = (uint)Random.Shared.NextInt64(0, 1L << 32); } while (audioSsrc == videoSsrc);
             this.authenticated = !secure; // if not secure, auto-authenticate
             tcp.SendTimeout = SendTimeoutMs;
             ns = tcp.GetStream();
@@ -154,15 +159,16 @@ namespace V380Decoder.src
         private sealed class UdpTransport : IDisposable
         {
             public readonly UdpClient Rtp, Rtcp;
-            public readonly IPEndPoint Destination;
+            public readonly IPEndPoint Destination, RtcpDestination;
             public int RtpPort => ((IPEndPoint)Rtp.Client.LocalEndPoint).Port;
             public int RtcpPort => ((IPEndPoint)Rtcp.Client.LocalEndPoint).Port;
-            public UdpTransport(IPAddress remote, int port)
+            public UdpTransport(IPAddress remote, int port, int rtcpPort)
             {
                 Destination = new IPEndPoint(remote, port);
+                RtcpDestination = new IPEndPoint(remote, rtcpPort);
                 Rtp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
                 Rtp.Client.SendTimeout = SendTimeoutMs;
-                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); }
+                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); Rtcp.Client.SendTimeout = SendTimeoutMs; }
                 catch { Rtp.Dispose(); throw; }
             }
             public void Dispose() { Rtp.Dispose(); Rtcp.Dispose(); }
@@ -263,7 +269,7 @@ namespace V380Decoder.src
                                 !match.Success || !int.TryParse(match.Groups[1].Value, out int port) || port is < 1 or > 65535 ||
                                 !int.TryParse(match.Groups[2].Value, out int rtcpPort) || rtcpPort is < 1 or > 65535 || port == rtcpPort)
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
-                            var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port);
+                            var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port, rtcpPort);
                             if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioSetup = true; }
                             else { videoUdp?.Dispose(); videoUdp = udp; videoSetup = true; }
                             routePinned = true;
@@ -372,6 +378,12 @@ namespace V380Decoder.src
         // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
+            if (!alive || !playing || !videoSetup || f == null) return;
+            PushVideo(f, server.MediaClock.VideoTimestamp(server.MediaClock.Now, WantsConversion));
+        }
+
+        internal void PushVideo(FrameData f, uint timestamp)
+        {
             if (!alive || !playing || !videoSetup || !videoRequested || f == null) return;
             if (f.Codec == VideoCodec.Mjpeg)
             {
@@ -380,36 +392,67 @@ namespace V380Decoder.src
             else if (WantsNativeJpeg || (WantsConversion && f.Codec != VideoCodec.H264) ||
                 (videoRequested && videoSelection == RtspVideoSelection.H264 && f.Codec != VideoCodec.H264) ||
                 (videoRequested && videoSelection == RtspVideoSelection.H265 && f.Codec != VideoCodec.H265)) return;
-            // Camera timestamps can repeat or jump backwards (firmware v32).
-            uint tick = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
-            mediaQueue.TryEnqueue(f, video: true, duration: tick);
+            mediaQueue.TryEnqueue(f, video: true, timestamp: timestamp);
         }
 
-        internal void SkipJpegFrame(FrameData f)
+        internal void SkipJpegFrame()
         {
             if (!alive || !playing || !videoSetup || !WantsNativeJpeg) return;
-            uint duration = f.FrameRate is > 0 and <= 120 ? 90000u / f.FrameRate : 7500u;
-            mediaQueue.SkipVideo(duration);
+            mediaQueue.SkipVideo();
         }
 
         public void PushAudio(FrameData f)
+        {
+            if (!alive || !playing || !audioSetup || f?.Payload == null || f.Payload.Length == 0) return;
+            if (server.AudioCodec == RtspAudioCodec.Aac
+                ? !f.AacAccessUnit || f.Payload.Length > RtpAac.MaxAccessUnitBytes
+                : f.AacAccessUnit || f.Payload.Length % RtspAudio.BytesPerSample(server.AudioCodec) != 0) return;
+            uint samples = server.AudioCodec == RtspAudioCodec.Aac ? RtpAac.SamplesPerAccessUnit :
+                (uint)(f.Payload.Length / RtspAudio.BytesPerSample(server.AudioCodec));
+            PushAudio(f, server.MediaClock.AudioTimestamp(samples, server.MediaClock.Now));
+        }
+
+        internal void PushAudio(FrameData f, uint timestamp)
         {
             if (!alive || !playing || !audioSetup || f?.Payload == null) return;
             if (server.AudioCodec == RtspAudioCodec.Aac)
             {
                 if (!f.AacAccessUnit || f.Payload.Length is < 1 or > RtpAac.MaxAccessUnitBytes) return;
-                mediaQueue.TryEnqueue(f, video: false, duration: RtpAac.SamplesPerAccessUnit);
+            }
+            else if (f.AacAccessUnit || f.Payload.Length % RtspAudio.BytesPerSample(server.AudioCodec) != 0) return;
+            mediaQueue.TryEnqueue(f, video: false, timestamp: timestamp);
+        }
+
+        private void SendReports()
+        {
+            var reference = server.MediaClock.GetReference(server.MediaClock.Now);
+            if (videoSetup && videoReport.HasSent)
+                SendControl(videoCh, videoUdp, videoReport.Build(videoSsrc, reference.Ntp, reference.Video, rtcpCname));
+            if (audioSetup && audioReport.HasSent)
+                SendControl(audioCh, audioUdp, audioReport.Build(audioSsrc, reference.Ntp, reference.Audio, rtcpCname));
+        }
+
+        private void SendControl(byte rtpChannel, UdpTransport udp, byte[] packet)
+        {
+            if (udp != null)
+            {
+                try { udp.Rtcp.Send(packet.AsSpan(), udp.RtcpDestination); }
+                catch (SocketException) { /* A missing UDP RTCP receiver must not interrupt RTP. */ }
                 return;
             }
-            if (f.AacAccessUnit) return;
-            int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
-            if (f.Payload.Length % bytesPerSample != 0) return;
-            mediaQueue.TryEnqueue(f, video: false, duration: (uint)(f.Payload.Length / bytesPerSample));
+            byte[] frame = new byte[4 + packet.Length];
+            frame[0] = 0x24;
+            frame[1] = (byte)(rtpChannel + 1);
+            frame[2] = (byte)(packet.Length >> 8);
+            frame[3] = (byte)packet.Length;
+            packet.CopyTo(frame, 4);
+            lock (ns) ns.Write(frame, 0, frame.Length);
         }
 
         private void MediaLoop()
         {
             long nextDropLog = 0;
+            long nextReport = Environment.TickCount64 + InitialRtcpDelayMs;
             (long Video, long Audio) lastReported = default;
             void ReportDrops()
             {
@@ -421,13 +464,23 @@ namespace V380Decoder.src
 
             try
             {
-                while (mediaQueue.TryTake(out var item))
+                while (!mediaQueue.Stopped)
                 {
+                    int wait = (int)Math.Clamp(nextReport - Environment.TickCount64, 1, int.MaxValue);
+                    bool haveMedia = mediaQueue.TryTake(out var item, wait);
                     lock (mediaState)
                     {
                         if (!alive || mediaQueue.Stopped) break;
-                        if (item.Video) WriteVideo(item.Frame, item.Timestamp);
-                        else WriteAudio(item.Frame, item.Timestamp);
+                        if (haveMedia)
+                        {
+                            if (item.Video) WriteVideo(item.Frame, item.Timestamp);
+                            else WriteAudio(item.Frame, item.Timestamp);
+                        }
+                        if (Environment.TickCount64 >= nextReport)
+                        {
+                            SendReports();
+                            nextReport = Environment.TickCount64 + RtcpIntervalMs + Random.Shared.Next(0, 1000);
+                        }
                     }
                     // Report from the sender, not the camera/encoder producer.
                     if (Environment.TickCount64 >= nextDropLog)
@@ -610,6 +663,7 @@ namespace V380Decoder.src
             var udp = pt == RtspAudio.PayloadType(server.AudioCodec) ? audioUdp : videoUdp;
             if (udp != null) udp.Rtp.Send(frame.AsSpan(4), udp.Destination);
             else lock (ns) { ns.Write(frame, 0, frame.Length); }
+            (pt == RtspAudio.PayloadType(server.AudioCodec) ? audioReport : videoReport).Record(length);
         }
     }
 }

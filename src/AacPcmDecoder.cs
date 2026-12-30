@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading.Channels;
 
@@ -12,7 +13,9 @@ internal sealed class AacPcmDecoder
     internal const int PcmFrameBytes = 1024 * 2;
     private const int MaxPendingUnits = 16;
     private int pendingUnits;
-    private readonly Channel<byte[]> queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaxPendingUnits)
+    private readonly record struct Batch(byte[] Data, int Units, long ReceivedAt);
+    private readonly ConcurrentQueue<long> pendingTimes = new();
+    private readonly Channel<Batch> queue = Channel.CreateBounded<Batch>(new BoundedChannelOptions(MaxPendingUnits)
     {
         SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait
     });
@@ -22,18 +25,21 @@ internal sealed class AacPcmDecoder
     internal Task Completion { get; }
 
     internal AacPcmDecoder(Action<byte[]> publish, string path = null)
+        : this((pcm, _) => publish(pcm), path) { }
+
+    internal AacPcmDecoder(Action<byte[], long> publish, string path = null)
     {
         Completion = Task.Run(() => RunAsync(publish, path));
     }
 
-    internal bool TryWrite(byte[] data)
+    internal bool TryWrite(byte[] data, long? receivedAt = null)
     {
         if (Completion.IsCompleted) return false;
         int units = AacPayloadDecoder.CountAdts(data);
         if (units == 0) return false;
         // Bound both the channel and all access units already in OS/FFmpeg
         // buffers; at 8 kHz the maximum outstanding audio is ~2 seconds.
-        if (Interlocked.Add(ref pendingUnits, units) <= MaxPendingUnits && queue.Writer.TryWrite(data))
+        if (Interlocked.Add(ref pendingUnits, units) <= MaxPendingUnits && queue.Writer.TryWrite(new Batch(data, units, receivedAt ?? Stopwatch.GetTimestamp())))
             return true;
         Interlocked.Add(ref pendingUnits, -units);
         return false;
@@ -57,7 +63,7 @@ internal sealed class AacPcmDecoder
         "-c:a", "pcm_s16le", "-flush_packets", "1", "-f", "s16le", "pipe:1"
     ];
 
-    private async Task RunAsync(Action<byte[]> publish, string path)
+    private async Task RunAsync(Action<byte[], long> publish, string path)
     {
         Process process = null;
         Task[] tasks = [];
@@ -106,21 +112,26 @@ internal sealed class AacPcmDecoder
 
     private async Task WriteAsync(Stream stream, CancellationToken ct)
     {
-        await foreach (byte[] bytes in queue.Reader.ReadAllAsync(ct))
+        await foreach (Batch batch in queue.Reader.ReadAllAsync(ct))
         {
-            await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+            // Enqueue one end-of-AU time before FFmpeg can produce its PCM.
+            // The AAC-LC decoder emits 1024 samples per validated ADTS AU.
+            for (int i = 0; i < batch.Units; i++)
+                pendingTimes.Enqueue(batch.ReceivedAt - (batch.Units - i - 1L) * 1024 * Stopwatch.Frequency / 8000);
+            await stream.WriteAsync(batch.Data, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
         }
     }
 
-    private async Task ReadAsync(Stream stream, Action<byte[]> publish, CancellationToken ct)
+    private async Task ReadAsync(Stream stream, Action<byte[], long> publish, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             byte[] pcm = new byte[PcmFrameBytes];
             await stream.ReadExactlyAsync(pcm, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            publish(pcm);
+            if (!pendingTimes.TryDequeue(out long receivedAt)) throw new IOException("Unexpected AAC decoder output");
+            publish(pcm, receivedAt);
             Interlocked.Decrement(ref pendingUnits);
         }
     }

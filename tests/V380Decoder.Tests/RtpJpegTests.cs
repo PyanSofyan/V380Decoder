@@ -346,7 +346,7 @@ public class RtpJpegTests
             Assert.True(((surviving[13] << 16) | (surviving[14] << 8) | surviving[15]) > 0);
             while ((surviving[1] & 0x80) == 0) surviving = await ReadTcp(tcp.GetStream(), 6, ct);
             var (nextTimestamp, nextSequence) = await CheckJpegFrame(() => ReadTcp(tcp.GetStream(), 6, ct), jpeg);
-            Assert.True(nextTimestamp > firstTimestamp);
+            Assert.True(unchecked((int)(nextTimestamp - firstTimestamp)) > 0);
             Assert.True(nextSequence > firstSequence);
 
             legacy.Close();
@@ -371,10 +371,12 @@ public class RtpJpegTests
         {
             await client.ConnectAsync(IPAddress.Loopback, server.BoundPort, ct);
             await Setup(client.GetStream(), root, "RTP/AVP/TCP;unicast;interleaved=6-7", "JPEG/90000", ct);
+            server.PushVideo(Frame(jpeg));
+            var (before, _) = await CheckJpegFrame(() => ReadTcp(client.GetStream(), 6, ct), jpeg);
             server.PushVideo(Frame(NativeMjpegTests.Jpeg())); // single unsupported frame is skipped
             server.PushVideo(Frame(jpeg));
             var (timestamp, _) = await CheckJpegFrame(() => ReadTcp(client.GetStream(), 6, ct), jpeg);
-            Assert.Equal(15000u, timestamp); // the skipped frame occupies its time slot
+            Assert.True(unchecked((int)(timestamp - before)) >= 2);
             Assert.False(server.CompatibilityEncoderActive);
             for (int i = 0; i < 3; i++) server.PushVideo(Frame(NativeMjpegTests.Jpeg()));
             // The session is closed instead of changing to H264 behind its SDP.
@@ -421,12 +423,8 @@ public class RtpJpegTests
 
     private static async Task<byte[]> ReadTcp(NetworkStream stream, int channel, CancellationToken ct)
     {
-        byte[] header = new byte[4];
-        await stream.ReadExactlyAsync(header, ct);
-        Assert.Equal(0x24, header[0]);
-        Assert.Equal(channel, header[1]);
-        byte[] rtp = new byte[BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(2))];
-        await stream.ReadExactlyAsync(rtp, ct);
+        var (actual, rtp) = await AudioPipelineTests.ReadRtp(stream, ct);
+        Assert.Equal(channel, actual);
         return rtp;
     }
 

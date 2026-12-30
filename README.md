@@ -118,9 +118,22 @@ PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
 with PCM RTSP is rejected. Legacy PCMA audio passes through in PCMA mode
 and is converted for PCMU or PCM. Native IMA WAV blocks are not RTP DVI4 packets.
 
-RTP timestamps advance by the number of transmitted samples, not unreliable
-camera timestamps. Dropped audio is not reconstructed; synchronization
-after loss or reconnection still requires validation on physical equipment.
+RTP video and audio share a monotonic server time reference (90 kHz video,
+8 kHz audio), with independently randomized timestamp origins. Video timing
+uses frame receipt times; audio uses exact sample counts and re-anchors
+forward after a significant arrival gap (over 200 ms) or source reconnect.
+Native AAC access units advance by 1024 samples; AAC converted by FFmpeg
+retains the input access-unit timing. The server sends compound RTCP Sender
+Reports with SDES CNAME for active tracks, over the negotiated TCP control
+channels or UDP RTCP ports, including during media gaps.
+
+This is receipt-time synchronization, not verified camera capture-time
+synchronization. Camera timestamps are not trusted because their units and
+behavior vary across firmware. The H.264 compatibility encoder currently
+timestamps its output on publication; conversion latency, network jitter,
+missing audio, and clock drift may still affect A/V alignment. No audio
+resampling, gap concealment or additional video buffering is introduced.
+Real camera/NVR long-duration verification is still required.
 
 
 ## Tested Cameras
