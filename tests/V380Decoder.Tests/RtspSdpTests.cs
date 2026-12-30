@@ -196,14 +196,14 @@ public class RtspSdpTests
     private static string Setup(int seq, int track) =>
         $"SETUP rtsp://localhost/live/trackID={track} RTSP/1.0\r\nCSeq: {seq}\r\nTransport: RTP/AVP/TCP;unicast;interleaved={track * 2}-{track * 2 + 1}\r\n\r\n";
 
-    private static async Task<TcpClient> Connect(RtspServer server)
+    internal static async Task<TcpClient> Connect(RtspServer server)
     {
         var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, server.BoundPort);
         return client;
     }
 
-    private static async Task<string> Request(TcpClient client, string request)
+    internal static async Task<string> Request(TcpClient client, string request)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
         var stream = client.GetStream();
@@ -223,3 +223,4 @@ public class RtspSdpTests
         return header + Encoding.UTF8.GetString(body);
     }
 }
+

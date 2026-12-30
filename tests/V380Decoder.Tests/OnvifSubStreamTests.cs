@@ -24,6 +24,35 @@ public class OnvifSubStreamTests
             ctx ?? Context(), info, 8554, codec));
 
     [Theory]
+    [InlineData(OnvifSoap.Media1)]
+    [InlineData(OnvifSoap.Media2)]
+    public void NativeModeAdvertisesOnlyVerifiedLowerResolutionWithIndependentUris(string service)
+    {
+        var ctx = Context();
+        ctx.Items[OnvifMedia.NativeModeKey] = true;
+        var hd = new VideoStreamInfo(VideoCodec.H264, 1280, 720, 15);
+        XNamespace ns = service;
+        Assert.Single(Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles"));
+        ctx.Items[OnvifMedia.SubInfoKey] = hd;
+        Assert.Single(Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles"));
+        Assert.Contains("NoProfile", Invoke(service, "GetStreamUri", hd,
+            new XElement(ns + "ProfileToken", "Profile_2"), ctx).ToString());
+        ctx.Items[OnvifMedia.SubInfoKey] = new VideoStreamInfo(VideoCodec.H264, 640, 360, 10, H264Profile: "Baseline");
+        var profiles = Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles").ToArray();
+        Assert.Equal(2, profiles.Length);
+        Assert.Equal(new[] { 1280, 640 }, profiles.Select(p => (int)p.Descendants(T + "Resolution").Single().Element(T + "Width")));
+        Assert.Equal(new[] { 720, 360 }, profiles.Select(p => (int)p.Descendants(T + "Resolution").Single().Element(T + "Height")));
+        Assert.Equal(new[] { 15, 10 }, profiles.Select(p => (int)p.Descendants(T + "FrameRateLimit").Single()));
+        var encoder = Invoke(service, "GetVideoEncoderConfiguration", hd,
+            new XElement(ns + "ConfigurationToken", "VideoEnc_2"), ctx);
+        Assert.Equal(640, (int)encoder.Descendants(T + "Resolution").Single().Element(T + "Width"));
+        Assert.EndsWith("/sub", Invoke(service, "GetStreamUri", hd,
+            new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+        Assert.EndsWith("/snapshot/sub", Invoke(service, "GetSnapshotUri", hd,
+            new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+    }
+
+    [Theory]
     [InlineData(OnvifSoap.Media1, VideoCodec.H264, "Profile_1", "Profile_2", "VideoEnc_1", "VideoEnc_2", "H264", 1920, 3240, "/live", "/sub")]
     [InlineData(OnvifSoap.Media2, VideoCodec.H264, "Profile_1", "Profile_2", "VideoEnc_1", "VideoEnc_2", "H264", 1920, 3240, "/live", "/sub")]
     [InlineData(OnvifSoap.Media2, VideoCodec.H265, "Profile_1", "Profile_2", "VideoEnc_1", "VideoEnc_2", "H265", 1920, 3240, "/live", "/sub")]
@@ -142,3 +171,4 @@ public class OnvifSubStreamTests
         finally { server.Stop(); }
     }
 }
+
