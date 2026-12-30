@@ -19,7 +19,8 @@ namespace V380Decoder.src
         // concurrent set of active sessions
         private readonly ConcurrentDictionary<int, RtspSession> sessions = new();
         private int nextId;
-        internal RtspMediaClock MediaClock { get; init; } = new();
+        internal RtspMediaClock MediaClock { get; init; } = new(
+            useCameraClock: Environment.GetEnvironmentVariable("V380_RTSP_CAMERA_CLOCK") == "1");
 
         // Codec parameter sets used in SDP.
         private byte[] cachedVps, cachedSps, cachedPps;
@@ -135,16 +136,14 @@ namespace V380Decoder.src
         }
 
         internal void ResetForQualityChange() => ResetVideo(true);
-        internal void ResetForStreamDisconnect()
-        {
-            MediaClock.AudioDiscontinuity();
-            ResetVideo(false);
-        }
+        internal void ResetForStreamDisconnect() => ResetVideo(false);
 
         private void ResetVideo(bool qualityChange)
         {
             lock (compatibilityLock)
             {
+                if (qualityChange) MediaClock.ResetSourceTiming();
+                else MediaClock.AudioDiscontinuity();
                 lock (sdpLock)
                 {
                     cachedVps = cachedSps = cachedPps = null;
@@ -169,7 +168,7 @@ namespace V380Decoder.src
 
         internal void PushVideo(FrameData f, long receivedAt)
         {
-            uint timestamp = MediaClock.VideoTimestamp(receivedAt);
+            uint timestamp;
             if (f.Codec == VideoCodec.Mjpeg)
                 RtpJpeg.TryParse(f.Payload, out f.JpegRtp);
             bool changed, pending;
@@ -178,6 +177,7 @@ namespace V380Decoder.src
                 changed = CacheParameterSets(f);
                 if (changed)
                 {
+                    MediaClock.ResetSourceTiming();
                     foreach (var session in sessions.Values)
                         if (session.HasNegotiatedVideo) session.InvalidateVideo();
                     StopCompatibility();
@@ -194,6 +194,13 @@ namespace V380Decoder.src
                         foreach (var s in sessions.Values.Where(s => s.WantsNativeJpeg)) s.InvalidateVideo();
                     }
                 }
+                ulong? sourceMs = f.Codec switch
+                {
+                    VideoCodec.H264 when f.RawType is 0x00 or 0x01 => f.Timestamp,
+                    VideoCodec.H265 when f.RawType is 0x28 or 0x29 => f.Timestamp,
+                    _ => null
+                };
+                timestamp = MediaClock.VideoTimestamp(receivedAt, sourceMs: sourceMs);
                 if (!pending)
                 {
                     if (f.Codec == VideoCodec.Mjpeg) compatibility?.Push(f);
@@ -243,7 +250,8 @@ namespace V380Decoder.src
             }
             int bytesPerSample = RtspAudio.BytesPerSample(AudioCodec);
             if (f?.Payload == null || f.Payload.Length == 0 || f.Payload.Length % bytesPerSample != 0 || f.AacAccessUnit) return;
-            uint audioTimestamp = MediaClock.AudioTimestamp((uint)(f.Payload.Length / bytesPerSample), receivedAt);
+            uint audioTimestamp = MediaClock.AudioTimestamp((uint)(f.Payload.Length / bytesPerSample),
+                receivedAt, sourceMs: f.RawType == 0x16 ? f.Timestamp : null);
             foreach (var s in sessions.Values) s.PushAudio(f, audioTimestamp);
         }
 
@@ -380,6 +388,7 @@ namespace V380Decoder.src
                         StopCompatibility();
                         var cache = new RtspServer(0, false, "", "", AudioCodec, cameraName);
                         Volatile.Write(ref compatibilitySdp, cache);
+                        MediaClock.SetCompatibilityTiming(true);
                         compatibility = new H264CompatibilityStream(info, frame =>
                         {
                             if (!ReferenceEquals(Volatile.Read(ref compatibilitySdp), cache)) return;
@@ -417,6 +426,7 @@ namespace V380Decoder.src
             Volatile.Write(ref compatibilitySdp, null);
             compatibility?.Dispose();
             compatibility = null;
+            MediaClock.SetCompatibilityTiming(false);
         }
 
         // Walk Annex-B start codes, call cb(nalType, nalBytes) for each NAL.

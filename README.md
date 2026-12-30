@@ -127,13 +127,33 @@ retains the input access-unit timing. The server sends compound RTCP Sender
 Reports with SDES CNAME for active tracks, over the negotiated TCP control
 channels or UDP RTCP ports, including during media gaps.
 
-This is receipt-time synchronization, not verified camera capture-time
-synchronization. Camera timestamps are not trusted because their units and
-behavior vary across firmware. The H.264 compatibility encoder currently
-timestamps its output on publication; conversion latency, network jitter,
-missing audio, and clock drift may still affect A/V alignment. No audio
-resampling, gap concealment or additional video buffering is introduced.
-Real camera/NVR long-duration verification is still required.
+Receipt-time synchronization remains the default. For experimental
+source-clock timing, set the environment variable
+`V380_RTSP_CAMERA_CLOCK=1` (for Docker, add `-e V380_RTSP_CAMERA_CLOCK=1`).
+Five authorized LAN/WAN capture files show the 64-bit little-endian header
+field at bytes 8–15 advancing approximately 1,000 units per second in
+H.264/H.265 and IMA audio (0x16), with a common relative A/V epoch. This
+supports a millisecond interpretation, not a verified sensor capture instant
+or an absolute UTC clock. AAC, legacy PCMA and JPEG were not validated.
+
+With the experimental mode enabled, the bridge starts with receipt timing
+and uses the candidate clock only after both native video and IMA audio
+have at least ten increasing observations spanning at least two seconds,
+with bounded rate, decoded-audio cadence, and cross-track offset error.
+Implausible jumps, repeated
+or backward values, missing/unsupported timestamps, stale tracks,
+source reconnects, and quality/codec changes reset validation. It also
+falls back whenever the H.264 compatibility encoder is active, because
+converted video does not retain source timing. The log reports
+`timing=validated-camera-ms` or `timing=receipt` on transitions.
+RTP clocks never move backwards; audio still advances by the exact sample
+count, leaving gaps after significant losses. RTCP retains the same
+monotonic server NTP/RTP reference, not the camera's wall clock.
+
+No audio resampling, gap concealment or additional video buffering is
+introduced. The experimental mode still needs real camera/NVR A/V
+synchronization and long-duration drift measurements before becoming
+the default.
 
 
 ## Tested Cameras

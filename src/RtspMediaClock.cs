@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 namespace V380Decoder.src;
 
 // One reference clock for the native video, compatibility video and audio
-// tracks. No assumptions about the undocumented camera timestamp units.
+// tracks. The optional camera clock must first pass relative-clock validation.
 // Use monotonic elapsed time (not wall-clock adjustments) for both RTP and NTP.
 internal sealed class RtspMediaClock
 {
@@ -16,11 +16,14 @@ internal sealed class RtspMediaClock
     private readonly object gate = new();
     private long video = -1, converted = -1, audioNext = -1;
     private bool audioDiscontinuity;
+    private readonly RtspCameraClock cameraClock;
+    private bool compatibilityTiming;
     private readonly uint videoOffset, audioOffset;
 
-    internal RtspMediaClock(TimeProvider time = null, uint? videoOffset = null, uint? audioOffset = null)
+    internal RtspMediaClock(TimeProvider time = null, uint? videoOffset = null, uint? audioOffset = null, bool useCameraClock = false)
     {
         this.time = time ?? TimeProvider.System;
+        if (useCameraClock) cameraClock = new();
         origin = this.time.GetTimestamp();
         utcOrigin = this.time.GetUtcNow();
         this.videoOffset = videoOffset ?? BinaryPrimitives.ReadUInt32BigEndian(RandomNumberGenerator.GetBytes(4));
@@ -34,25 +37,28 @@ internal sealed class RtspMediaClock
     private static long Scale(long ticks, int rate) =>
         ticks / TimeSpan.TicksPerSecond * rate + ticks % TimeSpan.TicksPerSecond * rate / TimeSpan.TicksPerSecond;
 
-    internal uint VideoTimestamp(long receivedAt, bool compatibility = false)
+    internal uint VideoTimestamp(long receivedAt, bool compatibility = false, ulong? sourceMs = null)
     {
         lock (gate)
         {
             ref long previous = ref (compatibility ? ref converted : ref video);
-            // Use receipt time, not accumulated rounded nominal frame durations.
-            // At least one tick for coalesced frames; never go backwards.
-            previous = Math.Max(previous + 1, Scale(ElapsedTicks(receivedAt), VideoRate));
+            long ticks = ElapsedTicks(receivedAt);
+            if (!compatibility) ticks = MapSource(true, sourceMs, ticks);
+            // At least one tick for coalesced frames; never go backwards,
+            // including when changing between source and receipt clocks.
+            previous = Math.Max(previous + 1, Scale(ticks, VideoRate));
             return unchecked(videoOffset + (uint)previous);
         }
     }
 
-    internal uint AudioTimestamp(uint samples, long receivedAt)
+    internal uint AudioTimestamp(uint samples, long receivedAt, ulong? sourceMs = null)
     {
         lock (gate)
         {
             // Complete audio frames arrive after their samples were captured.
             // This approximates the first sample, including batched AAC units.
-            long estimated = Math.Max(0, Scale(ElapsedTicks(receivedAt), AudioRate) - samples);
+            long ticks = MapSource(false, sourceMs, ElapsedTicks(receivedAt), samples);
+            long estimated = Math.Max(0, Scale(ticks, AudioRate) - samples);
             if (audioNext < 0 || audioDiscontinuity || estimated - audioNext > AudioGapSamples)
                 audioNext = Math.Max(audioNext, estimated);
             audioDiscontinuity = false;
@@ -62,9 +68,68 @@ internal sealed class RtspMediaClock
         }
     }
 
+    private long MapSource(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples = 0)
+    {
+        if (cameraClock == null || compatibilityTiming) return receipt;
+        bool wasActive = cameraClock.Active;
+        long mapped = cameraClock.Map(isVideo, sourceMs, receipt, audioSamples);
+        if (wasActive != cameraClock.Active)
+        {
+            audioDiscontinuity = true;
+            Console.Error.WriteLine(cameraClock.Active
+                ? "[RTSP] timing=validated-camera-ms"
+                : "[RTSP] timing=receipt (camera clock validation lost)");
+        }
+        return mapped;
+    }
+
+    internal bool UsingCameraClock
+    {
+        get { lock (gate) return cameraClock?.Active == true; }
+    }
+
+    private void ResetCameraClockLocked()
+    {
+        if (cameraClock?.Active == true)
+            Console.Error.WriteLine("[RTSP] timing=receipt (camera clock reset)");
+        cameraClock?.Reset();
+    }
+
+    internal void ResetSourceTiming()
+    {
+        lock (gate)
+        {
+            if (cameraClock != null)
+            {
+                ResetCameraClockLocked();
+                audioDiscontinuity = true;
+            }
+        }
+    }
+
+    internal void SetCompatibilityTiming(bool active)
+    {
+        lock (gate)
+        {
+            if (compatibilityTiming == active) return;
+            compatibilityTiming = active;
+            // Keep audio on the original timeline whenever any client
+            // needs FFmpeg video, whose source PTS is not propagated.
+            if (cameraClock != null)
+            {
+                ResetCameraClockLocked();
+                audioDiscontinuity = true;
+            }
+        }
+    }
+
     internal void AudioDiscontinuity()
     {
-        lock (gate) audioDiscontinuity = true;
+        lock (gate)
+        {
+            ResetCameraClockLocked();
+            audioDiscontinuity = true;
+        }
     }
 
     internal readonly record struct Reference(ulong Ntp, uint Video, uint Audio);
