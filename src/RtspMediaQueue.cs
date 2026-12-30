@@ -70,6 +70,20 @@ internal sealed class RtspMediaQueue
         }
     }
 
+    // A native JPEG session can encounter a frame valid for HTTP but not
+    // representable in RFC 2435. Account for the skipped source frame so
+    // the next packet keeps its original place on the synthetic timeline.
+    internal void SkipVideo(uint duration)
+    {
+        if (duration == 0) return;
+        lock (gate)
+        {
+            if (stopped) return;
+            videoClock = unchecked(videoClock + duration);
+            droppedVideo++;
+        }
+    }
+
     internal bool TryTake(out Item item)
     {
         lock (gate)

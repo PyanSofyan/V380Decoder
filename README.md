@@ -10,6 +10,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 - ✅ Snapshot API
 - ✅ Cloud relay streaming support
 - ✅ H.265/HEVC streams (`0x28` keyframes and `0x29` inter frames)
+- Experimental native MJPEG input (`0x09`): complete plaintext JPEG frames, direct snapshots/web preview, native RTP/JPEG when representable and on-demand H.264 RTSP (see #27; physical camera confirmation pending)
 - ✅ Automatic media decryption layout detection for protocol versions 20/21
 
 ## Media streaming compatibility
@@ -426,6 +427,44 @@ while viewers are connected.
 ./V380Decoder --id 12345678 --username admin --password password --ip 192.168.1.2 --enable-mjpeg
 ```
 
+### Cameras with native MJPEG input (experimental)
+
+Type `0x09` accepts structurally valid, self-contained 8-bit JPEG images
+(baseline, extended sequential or progressive) immediately after the 16-byte
+camera frame header, irrespective of the Annex-B decryption mode. Frames
+are limited to 16 MiB and 16 megapixels. Unknown encryption, padding, missing
+tables and unsupported JPEG variants are rejected rather than guessed.
+`--output video` emits concatenated JPEG images (use `ffplay -f mjpeg -i pipe:0`);
+the snapshot and web MJPEG endpoints pass through the source JPEG without
+FFmpeg, even if FFmpeg is unavailable.
+
+RTSP selects a wire format when negotiating the session:
+
+| RTSP path | Video |
+|---|---|
+| `/live`, `/sub` | Native H.264/HEVC or RFC 2435 JPEG when representable; otherwise H.264 conversion for MJPEG input |
+| `/live/mjpeg` | Native RFC 2435 JPEG, or RTSP 503 if unavailable (no transcoding) |
+| `/live/h264`, `/live/h264/sub` | H.264, using one shared on-demand FFmpeg encoder if needed |
+
+Native RTP/JPEG uses payload type 26, 90 kHz timestamps and RFC 2435 types
+0/1/64/65 (4:2:2 or 4:2:0, baseline, standard Huffman tables, dimensions
+divisible by eight and no larger than 2040). The original compressed scan
+and current quantization coefficients are transmitted, not re-encoded.
+With restart markers, the receiver reassembles the whole frame.
+TCP interleaved RTP and UDP are supported. Each frame is independent; lost
+fragments may affect that frame but not the next one.
+
+A session retains its negotiated payload type. Unsupported individual JPEGs
+are skipped for native JPEG clients; after three consecutive incompatible
+frames those sessions are closed so clients can renegotiate. Existing H.264
+clients keep playing. The encoder drops stale queued JPEG frames on overload
+and is not started for native JPEG viewers.
+
+Both ONVIF media services still expose H.264 Baseline for MJPEG cameras
+using both existing profiles, preserving legacy NVR compatibility. Use the
+explicit native RTSP URI for clients that support RTP/JPEG.
+Testing on a real type-0x09 camera is still required.
+
 ### MJPEG Endpoint
 ```
 http://192.168.1.3:8080/mjpeg
@@ -677,9 +716,9 @@ then the application directory, then absolute directories in PATH. An invalid
 explicit override fails startup rather than silently selecting another binary.
 
 Without FFmpeg, native H.264/H.265 RTSP and audio remain available. Snapshot
-and MJPEG routes return HTTP 503 rather than silently waiting, and ONVIF
+and MJPEG routes for H.264/H.265 sources return HTTP 503 rather than silently waiting, and ONVIF
 reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
-HEVC-to-H.264 compatibility requires FFmpeg with libx264.
+HEVC-to-H.264 and MJPEG-to-H.264 compatibility require FFmpeg with libx264 and the respective decoder.
 
 ImageSharp and H264Sharp are no longer required, even when building from source.
 The prior H.264-only JPEG fallback is intentionally removed; source-only users

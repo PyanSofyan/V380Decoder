@@ -10,6 +10,7 @@ namespace V380Decoder.src
         public VideoCodec Codec = VideoCodec.H264;
         public int Width, Height;
         public byte[] Payload;
-        public bool IsKeyframe => RawType is 0x00 or 0x28;
+        internal RtpJpeg JpegRtp;
+        public bool IsKeyframe => RawType is 0x00 or 0x28 or 0x09;
     }
 }

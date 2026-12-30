@@ -55,8 +55,12 @@ public sealed class SnapshotManager : IDisposable
         get { lock (state) return codecKnown ? Supports(codec) : ffmpeg?.Snapshots == true; }
     }
 
-    private bool Supports(VideoCodec value) => value == VideoCodec.H265
-        ? ffmpeg?.HevcSnapshots == true : ffmpeg?.H264Snapshots == true;
+    private bool Supports(VideoCodec value) => value switch
+    {
+        VideoCodec.Mjpeg => true,
+        VideoCodec.H265 => ffmpeg?.HevcSnapshots == true,
+        _ => ffmpeg?.H264Snapshots == true
+    };
 
     // Called with state held. The wake-up also stops a decoder when no new
     // camera frames arrive (for example during an outage). If the queue is
@@ -74,11 +78,11 @@ public sealed class SnapshotManager : IDisposable
 
     private void SetMjpegActive(bool active)
     {
-        active = active && ffmpeg?.Snapshots == true;
+        active = active && (codecKnown ? Supports(codec) : ffmpeg?.Snapshots == true);
         if (mjpegActive == active) return;
         mjpegActive = active;
         awaitingKeyframe = true;
-        cachedJpeg = null;
+        if (!codecKnown || codec != VideoCodec.Mjpeg) cachedJpeg = null;
         AdvanceGeneration();
     }
 
@@ -120,6 +124,7 @@ public sealed class SnapshotManager : IDisposable
         {
             if (disposed != 0) return;
             codecKnown = false;
+            if (ffmpeg?.Snapshots != true) mjpegActive = false;
             vps = sps = pps = keyframe = cachedJpeg = null;
             awaitingKeyframe = true;
             AdvanceGeneration();
@@ -128,7 +133,12 @@ public sealed class SnapshotManager : IDisposable
 
     public void UpdateFrame(byte[] frame, int width, int height, bool isIFrame, VideoCodec value)
     {
-        if (ffmpeg?.Snapshots != true || Volatile.Read(ref disposed) != 0) return;
+        if (Volatile.Read(ref disposed) != 0) return;
+        if (value == VideoCodec.Mjpeg)
+        {
+            UpdateNativeJpeg(frame);
+            return;
+        }
         lock (state)
         {
             if (disposed != 0) return;
@@ -139,6 +149,8 @@ public sealed class SnapshotManager : IDisposable
                 vps = sps = pps = keyframe = cachedJpeg = null;
                 awaitingKeyframe = true;
                 AdvanceGeneration();
+                if (subscribers.Count > 0) SetMjpegActive(true);
+                if (!Supports(codec)) SetMjpegActive(false);
             }
             if (!Supports(codec)) return;
             AnnexB.Parse(frame, codec, (type, nal) =>
@@ -163,6 +175,28 @@ public sealed class SnapshotManager : IDisposable
         }
     }
 
+    private void UpdateNativeJpeg(byte[] frame)
+    {
+        if (frame == null || !JpegPayloadDecoder.TryValidate(frame, out _, out _)) return;
+        Action<byte[]>[] callbacks;
+        lock (state)
+        {
+            if (disposed != 0) return;
+            if (!codecKnown || codec != VideoCodec.Mjpeg)
+            {
+                codecKnown = true;
+                codec = VideoCodec.Mjpeg;
+                vps = sps = pps = keyframe = cachedJpeg = null;
+                AdvanceGeneration(); // stop any old FFmpeg preview
+                if (subscribers.Count > 0) SetMjpegActive(true);
+            }
+            cachedJpeg = frame;
+            firstLiveFrame.TrySetResult();
+            callbacks = subscribers.ToArray();
+        }
+        foreach (var callback in callbacks) { try { callback(frame); } catch { } }
+    }
+
     private bool HasParameterSets() => sps != null && pps != null && (codec != VideoCodec.H265 || vps != null);
     private byte[] Prepend(byte[] frame)
     {
@@ -183,7 +217,7 @@ public sealed class SnapshotManager : IDisposable
         bool entered = false;
         try
         {
-            lock (state) { if (mjpegActive && cachedJpeg != null) return cachedJpeg; }
+            lock (state) { if ((mjpegActive || codecKnown && codec == VideoCodec.Mjpeg) && cachedJpeg != null) return cachedJpeg; }
             await snapshotGate.WaitAsync(timeout.Token);
             entered = true;
             byte[] input;
@@ -194,6 +228,7 @@ public sealed class SnapshotManager : IDisposable
                 Task pending;
                 lock (state)
                 {
+                    if (codecKnown && codec == VideoCodec.Mjpeg) return cachedJpeg;
                     if (!mjpegActive)
                     {
                         if (keyframe == null || !HasParameterSets()) return cachedJpeg;
