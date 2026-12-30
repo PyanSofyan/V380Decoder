@@ -274,19 +274,54 @@ def build_config(original, image, token, api):
     return config, extras
 
 
-def snapshot(api, reference):
-    ref = api.inspect(reference)
-    if BACKUP.match(name_of(ref)):
+def is_v380_image(image):
+    # Recognize the application's launch command in the immutable image config,
+    # not a mutable tag or a container name. This also handles old untagged
+    # images and containers recreated with an image ID instead of a tag.
+    config = image.get("Config") or {}
+    argv = (config.get("Entrypoint") or []) + (config.get("Cmd") or [])
+    return (argv[:1] in (["./V380Decoder"], ["/app/V380Decoder"], ["V380Decoder"])
+            or (argv[:1] in (["dotnet"], ["/usr/bin/dotnet"], ["/usr/share/dotnet/dotnet"])
+                and argv[1:2] in (["V380Decoder.dll"], ["./V380Decoder.dll"], ["/app/V380Decoder.dll"])))
+
+
+def snapshot(api, reference=None):
+    ref = api.inspect(reference) if reference else None
+    if ref and BACKUP.match(name_of(ref)):
         raise RecreateError("A retained backup cannot be used as reference")
-    old = ref["Image"]
     originals = []
+    recognized = {}
     for entry in api.containers():
-        if entry.get("ImageID") == old:
-            obj = api.inspect(entry["Id"])
-            if obj["Image"] == old and not BACKUP.match(name_of(obj)):
-                originals.append(obj)
-    if not any(o["Id"] == ref["Id"] for o in originals):
+        image_id = entry["ImageID"]
+        if ref and image_id != ref["Image"]:
+            continue
+        obj = api.inspect(entry["Id"])
+        if obj["Image"] != image_id:
+            raise RecreateError("Container image changed during discovery; rerun preview")
+        if BACKUP.match(name_of(obj)):
+            continue
+        if not ref:
+            if image_id not in recognized:
+                try:
+                    recognized[image_id] = is_v380_image(api.image(image_id))
+                except DockerError as exc:
+                    if exc.status != 404:
+                        raise
+                    # Docker can retain a stopped container after its image is
+                    # forcibly deleted. Fall back only to its saved launch
+                    # config, never guess based on a name or tag.
+                    recognized[image_id] = None
+            if recognized[image_id] is None:
+                if not is_v380_image(obj):
+                    continue
+            elif not recognized[image_id]:
+                continue
+        originals.append(obj)
+    if ref and not any(o["Id"] == ref["Id"] for o in originals):
         raise RecreateError("Reference changed during discovery")
+    if not originals:
+        raise RecreateError("No V380Decoder containers found; set V380_REFERENCE for a custom image")
+    old = tuple(sorted({o["Image"] for o in originals}))
     return old, sorted(originals, key=name_of)
 
 
@@ -436,16 +471,23 @@ def recreate(api, originals, image, seconds, publish, *, remove_backups=False):
     print("Recreation complete (no live RTSP/media validation performed).")
 
 
-def source_check(directory, expected):
+def source_check(directory, expected=None):
     def git(*args):
         return command(["git", *args], cwd=directory)
     if Path(git("rev-parse", "--show-toplevel")).resolve() != directory:
         raise RecreateError("V380_DIR must point to the root of the Git repository")
     origin = git("remote", "get-url", "origin")
-    valid = [base + expected + suffix
-             for base in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
-             for suffix in ("", ".git")]
-    if origin not in valid:
+    # The checkout's origin is the configured source of truth. By default
+    # accept GitHub V380Decoder repositories (including forks), not an
+    # arbitrary repository or a credential-bearing URL. An explicit override
+    # preserves the former exact-origin check and permits a renamed fork.
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                         r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+?)(?:\.git)?", origin)
+    if not match:
+        raise RecreateError("Unexpected Git origin (URL not displayed)")
+    repository = match.group(1).lower()
+    if (expected and repository != expected.lower()) or (
+            not expected and repository.split("/")[1] != "v380decoder"):
         raise RecreateError("Unexpected Git origin (URL not displayed)")
     if git("branch", "--show-current") != "main":
         raise RecreateError("Expected local main branch")
@@ -484,11 +526,9 @@ def main():
         parser.error("--remove-backups requires --apply")
     if args.refresh_dependencies and not args.apply:
         parser.error("--refresh-dependencies requires --apply")
-    reference = os.environ.get("V380_REFERENCE")
-    if not reference:
-        raise RecreateError("Set V380_REFERENCE to a container name or ID")
-    directory = Path(os.environ.get("V380_DIR", "/opt/v380")).resolve()
-    expected = os.environ.get("V380_EXPECTED_REPOSITORY", "PyanSofyan/V380Decoder")
+    reference = os.environ.get("V380_REFERENCE") or None
+    directory = Path(os.environ.get("V380_DIR") or Path(__file__).resolve().parents[1]).resolve()
+    expected = os.environ.get("V380_EXPECTED_REPOSITORY") or None
     tag = os.environ.get("V380_IMAGE", "v380decoder:latest")
     try:
         seconds = int(os.environ.get("V380_CHECK_SECONDS", "5"))
@@ -504,12 +544,15 @@ def main():
     old, originals = snapshot(api, reference)
     for obj in originals:
         try:
-            build_config(obj, old, "preview", api)
+            build_config(obj, obj["Image"], "preview", api)
         except RecreateError as exc:
             raise RecreateError(f"{name_of(obj)}: {exc}") from exc
-    print(f"Docker socket: {path}\nOld image: {old}\nDestination tag: {tag}\nAffected containers:")
+    print(f"Docker socket: {path}\nDestination tag: {tag}\nExisting images ({len(old)}):")
+    for image_id in old:
+        print(f"  {image_id}")
+    print("Affected containers:")
     for obj in originals:
-        print(f"  {name_of(obj)} ({obj['State']['Status']})")
+        print(f"  {name_of(obj)} ({obj['State']['Status']}, {obj['Image'][:19]})")
     if not args.apply:
         print("Preview only; nothing changed. Repeat with --apply to proceed.")
         return
@@ -550,14 +593,19 @@ def apply(api, git, docker, old, originals, reference, tag, seconds, remove_back
         new = iid.read_text().strip()
     if not ID.fullmatch(new) or api.image(new)["Id"] != new:
         raise RecreateError("Build did not return a local immutable image ID")
-    if new == old:
+    # Detect selection/state/settings changes during the Git/build phase,
+    # including when the build returns an image already in use.
+    current_old, current = snapshot(api, reference)
+    require_same_snapshot(old, originals, current_old, current)
+    pending = [obj for obj in originals if obj["Image"] != new]
+    if not pending:
         docker("image", "tag", new, tag)
         print("Image unchanged; containers were not recreated.")
         return
-    # Detect selection/state/settings changes during the Git/build phase.
-    current_old, current = snapshot(api, reference)
-    require_same_snapshot(old, originals, current_old, current)
-    recreate(api, originals, new, seconds, lambda: docker("image", "tag", new, tag),
+    for obj in originals:
+        if obj["Image"] == new:
+            print(f"{name_of(obj)}: already up to date; leaving unchanged.")
+    recreate(api, pending, new, seconds, lambda: docker("image", "tag", new, tag),
              remove_backups=remove_backups)
 
 

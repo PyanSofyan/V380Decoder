@@ -16,8 +16,14 @@ def run(*args, **kwargs):
     return subprocess.check_output(["docker", *args], text=True, **kwargs).strip()
 
 
-def build(directory, tag, body):
-    (directory / "Dockerfile").write_text("FROM busybox:1.38.0\n" + body + "\n"
+def build(directory, tag, body, *, recognized=True):
+    launch = ('WORKDIR /app\nCOPY V380Decoder /app/V380Decoder\n'
+              'RUN chmod +x /app/V380Decoder\nENTRYPOINT ["./V380Decoder"]\n'
+              if recognized else "")
+    # Use a harmless executable with the real image's entrypoint to test
+    # discovery without a full camera or .NET/FFmpeg build.
+    (directory / "V380Decoder").write_text('#!/bin/sh\nexec "$@"\n')
+    (directory / "Dockerfile").write_text("FROM busybox:1.38.0\n" + body + "\n" + launch +
                                          'VOLUME ["/anonymous"]\nCMD ["sleep", "600"]\n')
     iid = directory / "iid"
     run("build", "--iidfile", str(iid), "-t", tag, str(directory))
@@ -29,7 +35,7 @@ def main():
     label = "io.v380decoder.recreate.ci=" + prefix
     primary, secondary, volume = (prefix + "-" + x for x in ("primary", "secondary", "volume"))
     a, b, unrelated = (prefix + "-" + x for x in ("a", "b", "unrelated"))
-    tags = [prefix + ":" + x for x in ("old", "new", "bad")]
+    tags = [prefix + ":" + x for x in ("old", "new", "bad", "old2", "unrelated")]
     api = r.DockerAPI(r.docker_socket())
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -37,6 +43,8 @@ def main():
             old = build(directory, tags[0], "RUN touch /old-only\nLABEL version=old")
             new = build(directory, tags[1], "RUN touch /old-only\nLABEL version=new")
             bad = build(directory, tags[2], "LABEL version=bad")
+            old2 = build(directory, tags[3], "RUN touch /old-only\nLABEL version=old2")
+            other = build(directory, tags[4], "LABEL version=unrelated", recognized=False)
             run("network", "create", primary)
             run("network", "create", secondary)
             run("volume", "create", volume)
@@ -51,11 +59,15 @@ def main():
             run("network", "connect", "--alias", "extra-a", secondary, a)
             run("exec", a, "sh", "-c", "echo retained >/anonymous/file; echo named >/named/file; echo explicit >/explicit/file")
             run("run", "-d", "--name", b, "--label", label, "--network", primary,
-                old, "sh", "-c", "test -f /old-only && exec sleep 600")
-            run("run", "-d", "--name", unrelated, "--label", label, new)
+                old2, "sh", "-c", "test -f /old-only && exec sleep 600")
+            run("run", "-d", "--name", unrelated, "--label", label, other)
             old_unrelated_id = api.inspect(unrelated)["Id"]
-            _, originals = r.snapshot(api, a)
-            assert len(originals) == 2, [r.name_of(x) for x in originals]
+            # The old explicit selector still limits updates to a single image.
+            _, subset = r.snapshot(api, a)
+            assert [r.name_of(x) for x in subset] == [a]
+            images, originals = r.snapshot(api)
+            assert set(images) == {old, old2}, images
+            assert [r.name_of(x) for x in originals] == [a, b], [r.name_of(x) for x in originals]
             original_ids = {r.name_of(x): x["Id"] for x in originals}
             publish = Mock()
             # First replacement works; the second exits due to the missing file.
@@ -69,12 +81,13 @@ def main():
             for name in (a, b):
                 assert api.inspect(name)["Id"] == original_ids[name]
                 assert api.inspect(name)["State"]["Running"]
+                assert api.inspect(name)["Image"] == (old if name == a else old2)
             assert r.restart_policy(api.inspect(a))["Name"] == "unless-stopped"
             assert api.inspect(unrelated)["Id"] == old_unrelated_id
             # Verify successful replacement, while an intentionally stopped
             # container remains stopped and retains its existing mounts.
             run("stop", b)
-            _, originals = r.snapshot(api, a)
+            _, originals = r.snapshot(api)
             # Docker can enumerate multiple mount points in different orders.
             # Deliberately reorder the preview, so we exercise that case even
             # when the daemon happens to return the same order twice.
@@ -102,7 +115,12 @@ def main():
                 assert r.BACKUP.match(r.name_of(saved))
                 assert not saved["State"]["Running"]
                 assert r.restart_policy(saved)["Name"] == "no"
-            print("Docker integration: rollback, running/stopped states, networks, ports, mounts and unrelated container verified.")
+            images, selected = r.snapshot(api)
+            # The retained images are still recognized, but backups must not
+            # be included in the next update.
+            assert images == (new,), images
+            assert [r.name_of(x) for x in selected] == [a, b]
+            print("Docker integration: multi-image discovery, rollback, running/stopped states, networks, ports, mounts and unrelated container verified.")
     finally:
         # Cleanup only uniquely labelled fixtures created by this invocation.
         for ident in run("ps", "-aq", "--filter", "label=" + label).splitlines():

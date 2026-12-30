@@ -658,20 +658,38 @@ V380Decoder; it is not a full general-purpose system FFmpeg.
 #### Safely update standalone Docker containers
 
 On a Linux host with local Docker Engine (API 1.41+), Git and Python 3, use
-[`scripts/recreate_v380.sh`](scripts/recreate_v380.sh). Select a reference
-container explicitly. The script previews **all standalone containers using the
-reference's exact image ID**, including stopped containers, regardless of tag or
-name. Retained backups are excluded. Review the list before applying:
+[`scripts/recreate_v380.sh`](scripts/recreate_v380.sh). No environment variables are required. The script
+automatically discovers V380Decoder containers across all image versions,
+including stopped containers and images referenced by ID rather than tag.
+It identifies V380Decoder by the image's configured application launch command,
+not the container name. Retained backups are excluded. Review the list before applying:
 
 ```bash
-sudo V380_REFERENCE=my-v380-camera ./scripts/recreate_v380.sh
-sudo V380_REFERENCE=my-v380-camera ./scripts/recreate_v380.sh --apply
+sudo sh ./scripts/recreate_v380.sh
+sudo sh ./scripts/recreate_v380.sh --apply
 ```
 
-Defaults: `V380_DIR=/opt/v380`, `V380_IMAGE=v380decoder:latest`,
-`V380_CHECK_SECONDS=5` (1–600 seconds), and
-`V380_EXPECTED_REPOSITORY=PyanSofyan/V380Decoder` (override for a trusted fork).
-The working tree must be clean and on `main` with the expected GitHub origin.
+Running without arguments is the same as `--dry-run`: no Git fetch, build or
+container change is performed. The script updates all discovered containers
+with a single build; containers already using that image are left unchanged.
+
+Optional environment overrides (normally not needed):
+
+| Variable | Default |
+| --- | --- |
+| `V380_DIR` | Repository containing the script |
+| `V380_EXPECTED_REPOSITORY` | The configured GitHub `origin` for V380Decoder (original or fork) |
+| `V380_IMAGE` | `v380decoder:latest` |
+| `V380_REFERENCE` | All recognized V380Decoder images |
+| `V380_CHECK_SECONDS` | `5` (1–600 seconds) |
+
+Set `V380_REFERENCE` to a container name or ID to retain the previous
+selection behavior: update only containers using that exact image ID.
+This also supports custom images whose launch commands are not recognized.
+Set `V380_EXPECTED_REPOSITORY` to explicitly pin a trusted GitHub repository
+or use a renamed fork. The script accepts the configured GitHub origin via
+HTTPS or SSH; credential-bearing or unrelated URLs are rejected.
+The working tree must be clean and on `main`.
 The script fast-forwards to the fetched upstream commit, builds an image
 without changing the destination tag (with Docker `--pull` to refresh base
 images), then recreates containers by immutable
