@@ -17,7 +17,19 @@ namespace V380Decoder.src
         private volatile bool running;
 
         // concurrent set of active sessions
-        private readonly ConcurrentDictionary<int, RtspSession> sessions = new();
+        private ConcurrentDictionary<int, RtspSession> sessions = new();
+        private bool subMediaEngine;
+        private Func<VideoStreamInfo, bool> sourceAllowed;
+        private VideoStreamInfo lastConfirmedVideoInfo;
+        internal NativeSubstream NativeSubstream { get; private set; }
+        private IEnumerable<RtspSession> MediaSessions => sessions.Values.Where(s => ReferenceEquals(s.MediaSource, this));
+        internal VideoStreamInfo LastConfirmedVideoInfo { get { lock (sdpLock) return lastConfirmedVideoInfo; } }
+        internal VideoStreamInfo ConfirmedVideoInfo { get { lock (sdpLock) return SourceReady ? videoInfo : null; } }
+
+        internal void EnableNativeSubstream(Func<V380Client> factory) => NativeSubstream = new(this, factory);
+        internal RtspServer CreateSubMediaServer(Func<VideoStreamInfo, bool> allowed, TimeSpan wait) =>
+            new(0, secure, username, password, AudioCodec, cameraName)
+            { sessions = this.sessions, subMediaEngine = true, sourceAllowed = allowed, SdpWaitTimeout = wait };
         private int nextId;
         internal RtspMediaClock MediaClock { get; init; } = new(
             useCameraClock: Environment.GetEnvironmentVariable("V380_RTSP_CAMERA_CLOCK") == "1");
@@ -50,6 +62,8 @@ namespace V380Decoder.src
         private RtspVideoSelection SelectVideo(RtspVideoRoute route)
         {
             if (!SourceReady) throw new IOException("Camera video is not ready");
+            if (sourceAllowed != null && !sourceAllowed(videoInfo))
+                throw new IOException("Camera did not provide a confirmed lower-resolution SD stream");
             if (route == RtspVideoRoute.Mjpeg)
             {
                 if (!codecKnown || cachedCodec != VideoCodec.Mjpeg || !jpegRtpAvailable)
@@ -135,8 +149,7 @@ namespace V380Decoder.src
                     s.OnClose += () =>
                     {
                         sessions.TryRemove(id, out _);
-                        lock (compatibilityLock)
-                            if (!sessions.Values.Any(s => s.WantsConversion)) StopCompatibility();
+                        s.MediaSource.ReleaseUnusedCompatibility();
                     };
                     s.Start();
                 }
@@ -166,7 +179,7 @@ namespace V380Decoder.src
                     Monitor.PulseAll(sdpLock);
                 }
                 // Pending DESCRIBEs can still negotiate the new stream.
-                foreach (var session in sessions.Values)
+                foreach (var session in MediaSessions)
                     if (session.HasNegotiatedVideo) session.InvalidateVideo();
                 StopCompatibility();
             }
@@ -187,7 +200,7 @@ namespace V380Decoder.src
                 if (changed)
                 {
                     MediaClock.ResetSourceTiming(CameraClockReason.VideoFormatChange);
-                    foreach (var session in sessions.Values)
+                    foreach (var session in MediaSessions)
                         if (session.HasNegotiatedVideo) session.InvalidateVideo();
                     StopCompatibility();
                 }
@@ -200,7 +213,7 @@ namespace V380Decoder.src
                     // renegotiate. New /live clients then get H264 fallback.
                     if (f.Codec == VideoCodec.Mjpeg && incompatibleJpegFrames == 3)
                     {
-                        foreach (var s in sessions.Values.Where(s => s.WantsNativeJpeg)) s.InvalidateVideo();
+                        foreach (var s in MediaSessions.Where(s => s.WantsNativeJpeg)) s.InvalidateVideo();
                     }
                 }
                 ulong? sourceMs = f.Codec switch
@@ -221,7 +234,7 @@ namespace V380Decoder.src
             // data; closing the socket/UDP cleanup happen off the camera loop.
             if (changed) return;
             if (pending) return;
-            foreach (var s in sessions.Values)
+            foreach (var s in MediaSessions)
             {
                 if (f.Codec == VideoCodec.Mjpeg)
                 {
@@ -252,7 +265,7 @@ namespace V380Decoder.src
                 foreach (byte[] unit in units)
                 {
                     var frame = new FrameData { RawType = 0x18, Payload = unit, AacAccessUnit = true };
-                    foreach (var s in sessions.Values) s.PushAudio(frame, timestamp);
+                    foreach (var s in MediaSessions) s.PushAudio(frame, timestamp);
                     timestamp = unchecked(timestamp + RtpAac.SamplesPerAccessUnit);
                 }
                 return;
@@ -261,7 +274,7 @@ namespace V380Decoder.src
             if (f?.Payload == null || f.Payload.Length == 0 || f.Payload.Length % bytesPerSample != 0 || f.AacAccessUnit) return;
             uint audioTimestamp = MediaClock.AudioTimestamp((uint)(f.Payload.Length / bytesPerSample),
                 receivedAt, sourceMs: f.RawType == 0x16 ? f.Timestamp : null);
-            foreach (var s in sessions.Values) s.PushAudio(f, audioTimestamp);
+            foreach (var s in MediaSessions) s.PushAudio(f, audioTimestamp);
         }
 
         // ── codec parameter set extraction ──────────────────────
@@ -294,6 +307,7 @@ namespace V380Decoder.src
                         frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
                     lastKeyframe = frame;
                     waitingForQualityVideo = false;
+                    lastConfirmedVideoInfo = videoInfo;
                     Monitor.PulseAll(sdpLock);
                     return changed;
                 }
@@ -329,13 +343,19 @@ namespace V380Decoder.src
                         cachedVpsId = videoId;
                     }
                 });
-                videoInfo = new(frame.Codec, width, height, frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12);
+                string profile = frame.Codec == VideoCodec.H264 && cachedSps?.Length > 1 ? cachedSps[1] switch
+                {
+                    66 => "Baseline", 77 => "Main", 88 => "Extended", _ => "High"
+                } : "High";
+                videoInfo = new(frame.Codec, width, height, frame.FrameRate is > 0 and <= 120 ? frame.FrameRate : 12,
+                    H264Profile: profile);
                 if (changed) lastKeyframe = null;
                 if (frame.IsKeyframe && HasParameterSets)
                 {
                     lastKeyframe = frame;
                     waitingForQualityVideo = false;
                 }
+                if (SourceReady) lastConfirmedVideoInfo = videoInfo;
                 Monitor.PulseAll(sdpLock);
                 return changed;
             }
@@ -403,7 +423,7 @@ namespace V380Decoder.src
                             if (!ReferenceEquals(Volatile.Read(ref compatibilitySdp), cache)) return;
                             cache.CacheParameterSets(frame);
                             uint timestamp = MediaClock.VideoTimestamp(MediaClock.Now, compatibility: true);
-                            foreach (var session in sessions.Values)
+                            foreach (var session in MediaSessions)
                                 if (session.WantsConversion) session.PushVideo(frame, timestamp);
                         });
                         FrameData key;
@@ -427,7 +447,7 @@ namespace V380Decoder.src
         internal void ReleaseUnusedCompatibility()
         {
             lock (compatibilityLock)
-                if (!sessions.Values.Any(s => s.WantsConversion)) StopCompatibility();
+                if (!MediaSessions.Any(s => s.WantsConversion)) StopCompatibility();
         }
 
         private void StopCompatibility()
@@ -505,8 +525,10 @@ namespace V380Decoder.src
                 Monitor.PulseAll(sdpLock);
             }
             try { listener?.Stop(); } catch { }
-            foreach (var s in sessions.Values) s.Close();
+            foreach (var s in (subMediaEngine ? MediaSessions : sessions.Values).ToArray()) s.Close();
+            NativeSubstream?.Dispose();
             lock (compatibilityLock) StopCompatibility();
         }
     }
 }
+

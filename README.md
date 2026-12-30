@@ -216,6 +216,7 @@ The following additional software/firmware combinations were tested by [Aspirant
 | `--relay-refresh-minutes` | `5` | No | Cloud relay rediscovery interval/cooldown; `0` disables |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--quality` | `hd` | No | Requested camera quality: `sd` (0) or `hd` (1) |
+| `--native-substream` | off | No | Independent native SD on demand; requires RTSP output and HD quality |
 | `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, `aac` (native AAC), or `native` (stdout only); PCM RTSP requires ONVIF disabled |
 | `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
 | `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
@@ -346,7 +347,7 @@ stream encoded by FFmpeg, with the selected audio format. Its resolution fits wi
 HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
 `RTSP` (TCP) stream requests.
 
-Both ONVIF media services advertise two fixed profiles for NVRs that require a
+By default, both ONVIF media services advertise two fixed profiles for NVRs that require a
 main and sub-stream slot (including Dahua DMSS and the NVR web interface):
 
 | Service / camera codec | Main profile and URI | Sub profile and URI |
@@ -638,6 +639,30 @@ session, reauthenticates, and invalidates cached video data; RTSP clients need
 to reconnect. This selects the shared camera stream, not two simultaneous
 native SD/HD streams. The setting is in memory; use `--quality` for the
 desired startup value after restarting the application.
+
+**Independent native SD and HD (opt-in):**
+
+Add `--native-substream` to the normal RTSP command/container arguments (with
+`--quality hd`). `/live` retains the primary HD connection; `/sub` opens a
+separate authenticated native SD connection only when needed. Multiple SD
+viewers share that connection; the last disconnect releases it. Native mode
+also supports `/live/h264/sub`, `/sub/h264`, `/sub/mjpeg` and `/snapshot/sub`
+(the same codec/FFmpeg prerequisites apply per source). The HD stream is not
+reconfigured by SD demand. The quality-changing API returns HTTP 409 in this mode.
+
+ONVIF Media1 and Media2 probe SD on demand, cache the observed format, and
+publish distinct encoder configurations with actual codec/resolution/frame
+rate and separate stream/snapshot URIs. The primary profile remains available
+when SD is unavailable. An ignored SD selection (same or larger resolution)
+or failed negotiation is not advertised as a native SD profile; an RTSP SD
+request returns 503 rather than silently serving HD. ONVIF discovery of profiles
+may therefore wait up to eight seconds for SD media. The default (without the
+flag) preserves the existing shared-stream behavior for NVR compatibility.
+
+The camera/relay must support simultaneous sessions; some firmware may reject
+a second connection or interrupt its first connection. Verify on the physical
+camera before enabling this mode in production. Each active source consumes
+its own upstream bandwidth, and any required compatibility encoder is separate.
 
 **Status:**
 ```bash
