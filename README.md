@@ -152,6 +152,14 @@ source reconnects, and quality/codec changes reset validation. It also
 falls back whenever the H.264 compatibility encoder is active, because
 converted video does not retain source timing. The log reports
 `timing=validated-camera-ms` or `timing=receipt` on transitions.
+Validation-loss lines include the precise reason, track, measured relative
+deviation (`observed_ms`) and applicable bound (`limit_ms`) when available.
+Trial-rejection logs are rate-limited to one per 15 seconds, but all rejected
+observations are counted. The authenticated metrics API and Zabbix template
+expose mode, cumulative active/elapsed time, active share, activations,
+fallbacks, validation losses, trial rejections, last reasons and per-reason
+counters. This instrumentation does not change validation thresholds or RTP
+timing, and does not add a media buffer. See [monitoring/README.md](monitoring/README.md).
 RTP clocks never move backwards; audio still advances by the exact sample
 count, leaving gaps after significant losses. RTCP retains the same
 monotonic server NTP/RTP reference, not the camera's wall clock.

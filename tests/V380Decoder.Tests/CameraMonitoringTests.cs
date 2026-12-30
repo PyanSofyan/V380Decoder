@@ -22,6 +22,10 @@ public class CameraMonitoringTests
         Assert.Equal(-1, before.rtcp_max_loss_percent);
         Assert.Equal(-1, before.rtcp_max_jitter_ms);
         Assert.Equal(-1, before.rtcp_max_rtt_ms);
+        Assert.Equal("disabled", before.rtsp_camera_clock_mode);
+        Assert.Equal(-1d, before.rtsp_camera_clock_active_percent);
+        Assert.Equal("none", before.rtsp_camera_clock_last_loss);
+        Assert.Equal(0, before.rtsp_camera_clock_fallbacks_total);
 
         metrics.BeginConnection();
         metrics.Authenticated(32);
@@ -119,7 +123,12 @@ public class CameraMonitoringTests
             string body = await authorized.Content.ReadAsStringAsync();
             Assert.DoesNotContain("secret", body);
             using var json = JsonDocument.Parse(body);
-            Assert.Equal(79, json.RootElement.EnumerateObject().Count());
+            Assert.Equal(122, json.RootElement.EnumerateObject().Count());
+            // Camera-clock telemetry is additive and uses the existing authenticated endpoint.
+            Assert.Equal(0, json.RootElement.GetProperty("rtsp_camera_clock_activations_total").GetInt64());
+            Assert.Equal(0, json.RootElement.GetProperty("rtsp_camera_clock_validation_losses_total").GetInt64());
+            Assert.Equal("none", json.RootElement.GetProperty("rtsp_camera_clock_last_loss").GetString());
+            Assert.Equal("none", json.RootElement.GetProperty("rtsp_camera_clock_last_rejection").GetString());
             Assert.Equal("123", json.RootElement.GetProperty("camera_id").GetString());
             Assert.Equal(0, json.RootElement.GetProperty("stream_connected").GetInt32());
             Assert.Equal(-1, json.RootElement.GetProperty("video_frame_age_seconds").GetInt64());

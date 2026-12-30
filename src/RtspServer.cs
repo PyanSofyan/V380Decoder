@@ -151,8 +151,8 @@ namespace V380Decoder.src
         {
             lock (compatibilityLock)
             {
-                if (qualityChange) MediaClock.ResetSourceTiming();
-                else MediaClock.AudioDiscontinuity();
+                if (qualityChange) MediaClock.ResetSourceTiming(CameraClockReason.QualityChange);
+                else MediaClock.AudioDiscontinuity(CameraClockReason.StreamDisconnect);
                 lock (sdpLock)
                 {
                     cachedVps = cachedSps = cachedPps = null;
@@ -186,7 +186,7 @@ namespace V380Decoder.src
                 changed = CacheParameterSets(f);
                 if (changed)
                 {
-                    MediaClock.ResetSourceTiming();
+                    MediaClock.ResetSourceTiming(CameraClockReason.VideoFormatChange);
                     foreach (var session in sessions.Values)
                         if (session.HasNegotiatedVideo) session.InvalidateVideo();
                     StopCompatibility();

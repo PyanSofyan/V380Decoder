@@ -1,0 +1,243 @@
+using V380Decoder.src;
+using Xunit;
+
+namespace V380Decoder.Tests;
+
+public class RtspCameraClockDiagnosticsTests
+{
+    private const long Ms = TimeSpan.TicksPerMillisecond;
+    private const ulong Epoch = 1_700_000_000_000;
+
+    private sealed class ManualTime : TimeProvider
+    {
+        private long ticks;
+        private DateTimeOffset wall = DateTimeOffset.UnixEpoch;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => ticks;
+        public override DateTimeOffset GetUtcNow() => wall;
+        internal void At(long milliseconds) => ticks = milliseconds * Ms;
+        internal void JumpWall(TimeSpan interval) => wall += interval;
+    }
+
+    private static RtspCameraClock Confirm()
+    {
+        var clock = new RtspCameraClock();
+        for (long i = 0; i <= 2000; i += 40)
+        {
+            Assert.Equal(i * Ms, clock.Map(true, Epoch + (ulong)i, i * Ms));
+            Assert.Equal(i * Ms, clock.Map(false, Epoch + (ulong)i, i * Ms, 320));
+        }
+        Assert.True(clock.Active);
+        Assert.Equal(CameraClockReason.None, clock.LastRejection.Reason);
+        return clock;
+    }
+
+    [Theory]
+    [InlineData((int)CameraClockReason.MissingTimestamp, null, 2040, 0, true, null, null)]
+    [InlineData((int)CameraClockReason.ZeroTimestamp, 0UL, 2040, 0, true, null, null)]
+    [InlineData((int)CameraClockReason.RelativeRange, ulong.MaxValue, 2040, 0, true, null, 31536000000d)]
+    [InlineData((int)CameraClockReason.NonIncreasing, Epoch + 2000, 2040, 0, true, 0d, 0d)]
+    [InlineData((int)CameraClockReason.NonIncreasing, Epoch + 1998, 2040, 0, true, -2d, 0d)]
+    [InlineData((int)CameraClockReason.SourceGap, Epoch + 3041, 2040, 0, true, 1041d, 1000d)]
+    [InlineData((int)CameraClockReason.ReceiptBackwards, Epoch + 2040, 1999, 0, true, -1d, 0d)]
+    [InlineData((int)CameraClockReason.ReceiptGap, Epoch + 2040, 3041, 0, true, 1041d, 1000d)]
+    [InlineData((int)CameraClockReason.CrossTrackSkew, Epoch + 2040, 2600, 0, true, 560d, 500d)]
+    [InlineData((int)CameraClockReason.AudioCadence, Epoch + 2040, 2040, 4000, false, 460d, 200d)]
+    [InlineData((int)CameraClockReason.MappedAhead, Epoch + 2160, 2040, 0, true, 120d, 100d)]
+    public void RejectionExplainsExactExistingFallback(int reasonCode, ulong? source,
+        long receipt, uint samples, bool video, double? observed, double? limit)
+    {
+        var reason = (CameraClockReason)reasonCode;
+        var clock = Confirm();
+        Assert.Equal(receipt * Ms, clock.Map(video, source, receipt * Ms, samples));
+        Assert.False(clock.Active);
+        var diagnostic = clock.LastRejection;
+        Assert.Equal(reason, diagnostic.Reason);
+        Assert.Equal(video, diagnostic.Video);
+        if (reason != CameraClockReason.RelativeRange)
+            Assert.Equal(observed, diagnostic.ObservedMs);
+        else
+            Assert.True(diagnostic.ObservedMs > limit);
+        Assert.Equal(limit, diagnostic.LimitMs);
+        // No absolute source counter should appear in formatted diagnostics.
+        Assert.DoesNotContain(Epoch.ToString(), diagnostic.Describe());
+    }
+
+    [Fact]
+    public void StaleOtherTrackAndTrialTimeoutAreDistinct()
+    {
+        var clock = Confirm();
+        for (long i = 2040; i <= 3000; i += 40)
+            clock.Map(true, Epoch + (ulong)i, i * Ms);
+        Assert.Equal(3040 * Ms, clock.Map(true, Epoch + 3040, 3040 * Ms));
+        Assert.Equal(CameraClockReason.OtherTrackStale, clock.LastRejection.Reason);
+        Assert.Equal(1040d, clock.LastRejection.ObservedMs);
+        clock.Reset();
+        for (long i = 0; i <= 6040; i += 40)
+            clock.Map(true, Epoch + (ulong)i, i * Ms);
+        Assert.Equal(CameraClockReason.ObservationTimeout, clock.LastRejection.Reason);
+        Assert.Equal(6040d, clock.LastRejection.ObservedMs);
+        Assert.Equal(6000d, clock.LastRejection.LimitMs);
+    }
+
+    [Fact]
+    public void GradualLagStillFailsAtOriginalBound()
+    {
+        var clock = Confirm();
+        // Both tracks' arrival offsets rise gradually, staying within the
+        // cross-track bound, until the established anchor is too far behind.
+        for (long i = 1; i <= 5; i++)
+        {
+            long source = 2000 + i * 40, receipt = source + i * 100;
+            Assert.Equal(source * Ms, clock.Map(true, Epoch + (ulong)source, receipt * Ms));
+            Assert.Equal(source * Ms, clock.Map(false, Epoch + (ulong)source, receipt * Ms, 320));
+            Assert.True(clock.Active);
+        }
+        Assert.Equal(2741 * Ms, clock.Map(true, Epoch + 2240, 2741 * Ms));
+        Assert.Equal(CameraClockReason.MappedBehind, clock.LastRejection.Reason);
+        Assert.Equal(501d, clock.LastRejection.ObservedMs);
+        Assert.Equal(500d, clock.LastRejection.LimitMs);
+    }
+
+    private static void Feed(RtspMediaClock clock, ManualTime time, int start, int end)
+    {
+        for (int i = start; i <= end; i += 40)
+        {
+            time.At(i);
+            clock.VideoTimestamp(clock.Now, sourceMs: Epoch + (ulong)i);
+            clock.AudioTimestamp(320, clock.Now, Epoch + (ulong)i);
+        }
+    }
+
+    [Fact]
+    public void MonotonicModeDurationsAndCountersIncludeTrialAndExplicitReset()
+    {
+        var time = new ManualTime();
+        var clock = new RtspMediaClock(time, 0, 0, useCameraClock: true);
+        Feed(clock, time, 0, 2000);
+        time.At(3000);
+        time.JumpWall(TimeSpan.FromDays(-5));
+        var active = clock.GetCameraClockMetrics();
+        Assert.Equal("camera", active.Mode);
+        Assert.Equal(1, active.Activations);
+        Assert.Equal(1d, active.ActiveSeconds);
+        Assert.Equal(3d, active.ElapsedSeconds);
+        Assert.Equal(100d / 3, active.ActivePercent, 8);
+
+        // A repeated source timestamp is prioritized over receipt gap, as
+        // before; reading metrics cannot change the RTP clock or validation.
+        clock.VideoTimestamp(clock.Now, sourceMs: Epoch + 2000);
+        var loss = clock.GetCameraClockMetrics();
+        Assert.Equal("receipt", loss.Mode);
+        Assert.Equal(1, loss.Fallbacks);
+        Assert.Equal(1, loss.ValidationLosses);
+        Assert.Equal(0, loss.TrialRejections);
+        Assert.Equal(1, loss.Count(CameraClockReason.NonIncreasing));
+        Assert.Equal(1, loss.LossCount(CameraClockReason.NonIncreasing));
+        Assert.Equal("reason=NonIncreasing track=video observed_ms=0 limit_ms=0", loss.LastLoss);
+        Assert.Equal(1d, loss.ActiveSeconds);
+
+        time.At(3040);
+        clock.AudioTimestamp(320, clock.Now, 0);
+        var trial = clock.GetCameraClockMetrics();
+        Assert.Equal(1, trial.TrialRejections);
+        Assert.Equal(1, trial.Count(CameraClockReason.ZeroTimestamp));
+        Assert.Equal(0, trial.LossCount(CameraClockReason.ZeroTimestamp));
+        Assert.Equal("reason=ZeroTimestamp track=audio", trial.LastRejection);
+        Assert.Equal(loss.LastLoss, trial.LastLoss);
+        Assert.Equal(0, loss.Count(CameraClockReason.ZeroTimestamp)); // immutable snapshot
+
+        Feed(clock, time, 3080, 5080);
+        time.At(6080);
+        clock.SetCompatibilityTiming(true);
+        var converted = clock.GetCameraClockMetrics();
+        Assert.Equal("compatibility", converted.Mode);
+        Assert.Equal(2, converted.Activations);
+        Assert.Equal(2, converted.Fallbacks);
+        Assert.Equal(1, converted.ValidationLosses);
+        Assert.Equal(1, converted.Count(CameraClockReason.CompatibilityEncoder));
+        Assert.Equal("reason=CompatibilityEncoder", converted.LastLoss);
+        Assert.Equal(2d, converted.ActiveSeconds);
+        Assert.Equal(100d * 2 / 6.08, converted.ActivePercent, 8);
+
+        // Multiple explicit resets while already inactive do not count as
+        // additional fallbacks. Compatibility samples bypass validation.
+        clock.ResetSourceTiming(CameraClockReason.QualityChange);
+        clock.AudioTimestamp(320, clock.Now);
+        clock.SetCompatibilityTiming(false);
+        var inactive = clock.GetCameraClockMetrics();
+        Assert.Equal("receipt", inactive.Mode);
+        Assert.Equal(2, inactive.Fallbacks);
+        Assert.Equal(0, inactive.Count(CameraClockReason.QualityChange));
+        Assert.Equal(1, inactive.TrialRejections);
+    }
+
+    [Fact]
+    public void ServerDistinguishesQualityAndDisconnectResets()
+    {
+        var time = new ManualTime();
+        var clock = new RtspMediaClock(time, 0, 0, useCameraClock: true);
+        var server = new RtspServer(0, false, "", "") { MediaClock = clock };
+        try
+        {
+            Feed(clock, time, 0, 2000);
+            server.ResetForQualityChange();
+            var quality = clock.GetCameraClockMetrics();
+            Assert.Equal(1, quality.Count(CameraClockReason.QualityChange));
+            Assert.Equal("reason=QualityChange", quality.LastLoss);
+            Feed(clock, time, 2040, 4040);
+            server.ResetForStreamDisconnect();
+            var disconnect = clock.GetCameraClockMetrics();
+            Assert.Equal(1, disconnect.Count(CameraClockReason.StreamDisconnect));
+            Assert.Equal(2, disconnect.Fallbacks);
+            Assert.Equal(0, disconnect.ValidationLosses);
+            Assert.Equal("reason=StreamDisconnect", disconnect.LastLoss);
+        }
+        finally { server.Dispose(); }
+    }
+
+    [Fact]
+    public void DisabledModeDoesNotValidateOrCount()
+    {
+        var time = new ManualTime();
+        var clock = new RtspMediaClock(time, 0, 0);
+        Feed(clock, time, 0, 2000);
+        clock.SetCompatibilityTiming(true);
+        var disabled = clock.GetCameraClockMetrics();
+        Assert.Equal("disabled", disabled.Mode);
+        Assert.Equal(-1d, disabled.ActivePercent);
+        Assert.Equal(0, disabled.Activations);
+        Assert.Equal(0, disabled.Fallbacks);
+        Assert.Equal(0, disabled.Count(CameraClockReason.MissingTimestamp));
+        Assert.Equal("none", disabled.LastRejection);
+    }
+
+    [Fact]
+    public void MetricsApiSnapshotMapsCameraClockCountersAndNeverExposesRawTimestamp()
+    {
+        var time = new ManualTime();
+        var clock = new RtspMediaClock(time, 0, 0, useCameraClock: true);
+        var server = new RtspServer(0, false, "", "") { MediaClock = clock };
+        var monitoring = new CameraMonitoring(time);
+        try
+        {
+            Feed(clock, time, 0, 2000);
+            time.At(2040);
+            clock.VideoTimestamp(clock.Now, sourceMs: Epoch + 2160);
+            var metrics = monitoring.Snapshot("123", "Camera", "192.0.2.1", 8800, "LAN",
+                new VideoStreamInfo(VideoCodec.H264, 1280, 720, 25), null, server, 8080, 8554);
+            Assert.Equal("receipt", metrics.rtsp_camera_clock_mode);
+            Assert.Equal(1, metrics.rtsp_camera_clock_activations_total);
+            Assert.Equal(1, metrics.rtsp_camera_clock_fallbacks_total);
+            Assert.Equal(1, metrics.rtsp_camera_clock_validation_losses_total);
+            Assert.Equal(1, metrics.rtsp_camera_clock_rejected_mapped_ahead_total);
+            Assert.Equal(1, metrics.rtsp_camera_clock_loss_mapped_ahead_total);
+            Assert.Equal(0, metrics.rtsp_camera_clock_rejected_mapped_behind_total);
+            Assert.Equal("reason=MappedAhead track=video observed_ms=120 limit_ms=100",
+                metrics.rtsp_camera_clock_last_loss);
+            Assert.Equal(metrics.rtsp_camera_clock_last_loss, metrics.rtsp_camera_clock_last_rejection);
+            Assert.DoesNotContain(Epoch.ToString(), System.Text.Json.JsonSerializer.Serialize(metrics));
+        }
+        finally { server.Dispose(); }
+    }
+}
