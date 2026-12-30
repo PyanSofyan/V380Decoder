@@ -67,11 +67,11 @@ if [[ "$os" == mingw32 ]]; then system_ldflags="-static"; fi
     --pkg-config=pkg-config --pkg-config-flags=--static --extra-cflags="-I$prefix/include" \
     --extra-ldflags="-L$prefix/lib $system_ldflags" \
     --disable-autodetect --disable-network --disable-doc --disable-debug \
-    --disable-ffplay --disable-ffprobe --disable-everything --enable-ffmpeg \
-    --enable-protocol=pipe,file --enable-demuxer=h264,hevc,mjpeg,rawvideo,image2,image2pipe \
-    --enable-muxer=h264,mjpeg,image2,image2pipe,rawvideo,null \
-    --enable-parser=h264,hevc,mjpeg --enable-decoder=h264,hevc,mjpeg,rawvideo \
-    --enable-encoder=libx264,mjpeg,rawvideo --enable-filter=scale,format,null,buffer,buffersink,trim,setpts,fps
+    --disable-ffplay --disable-ffprobe --disable-everything --enable-ffmpeg --enable-swresample \
+    --enable-protocol=pipe,file --enable-demuxer=h264,hevc,mjpeg,rawvideo,image2,image2pipe,aac \
+    --enable-muxer=h264,mjpeg,image2,image2pipe,rawvideo,null,pcm_s16le \
+    --enable-parser=h264,hevc,mjpeg,aac --enable-decoder=h264,hevc,mjpeg,rawvideo,aac \
+    --enable-encoder=libx264,mjpeg,rawvideo,pcm_s16le --enable-filter=scale,format,null,buffer,buffersink,trim,setpts,fps,aresample,aformat,anull,abuffer,abuffersink,atrim,asetpts
   make -j"$jobs"
   cp "ffmpeg$ext" "$dest/ffmpeg$ext"
   cp COPYING.GPLv2 "$dest/LICENSE-FFmpeg.txt"

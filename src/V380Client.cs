@@ -71,6 +71,12 @@ namespace V380Decoder.src
         private DeviceInfo deviceInfo;
         private readonly VideoPayloadDecoder videoPayloadDecoder;
         private readonly AudioPayloadDecoder audioPayloadDecoder;
+        private readonly AacPayloadDecoder aacPayloadDecoder;
+        private readonly object audioGate = new();
+        private AacPcmDecoder aacWorker;
+        private byte? lastAudioType;
+        private long nextAacStart;
+        private bool audioDisposed;
         private readonly AudioOutputFormat audioFormat;
         internal RtspAudioCodec StreamAudioCodec { get; }
         private byte? nativeOutputType;
@@ -125,6 +131,7 @@ namespace V380Decoder.src
             StreamAudioCodec = rtspAudioCodec;
             videoPayloadDecoder = new VideoPayloadDecoder(aesKey);
             audioPayloadDecoder = new AudioPayloadDecoder(aesKey);
+            aacPayloadDecoder = new AacPayloadDecoder(aesKey);
             // The MJPEG flag controls the HTTP endpoint, not continuous decoding.
             snapshotManager = new SnapshotManager();
         }
@@ -233,8 +240,8 @@ namespace V380Decoder.src
                 try
                 {
                     if (ct.IsCancellationRequested || (permanentFailure && !attempt.IsCancellationRequested)) break;
-                    compatibility.ObserveAttempt(attemptedStream, sessionMediaFrames > 0, attempt.IsCancellationRequested);
-                    int delay = backoff.NextDelayMilliseconds(sessionMediaFrames);
+                    compatibility.ObserveAttempt(attemptedStream, Volatile.Read(ref sessionMediaFrames) > 0, attempt.IsCancellationRequested);
+                    int delay = backoff.NextDelayMilliseconds(Volatile.Read(ref sessionMediaFrames));
                     if (!attempt.IsCancellationRequested)
                     {
                         Console.Error.WriteLine($"[STREAM] Reconnecting with fresh authentication in {delay / 1000}s");
@@ -583,7 +590,7 @@ namespace V380Decoder.src
             bool needDecrypt = deviceVersion > 30;
             var videoAssembler = new FragmentAssembler("VIDEO");
             var jpegAssembler = new FragmentAssembler("MJPEG", JpegPayloadDecoder.MaximumBytes + 16);
-            var audioAssembler = new FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, audioPayloadDecoder.Reset);
+            var audioAssembler = new FragmentAssembler("AUDIO", AudioPayloadDecoder.MaxFrameBytes, ResetAudioDecoder);
 
             var header12 = new byte[12];
             var payloadBuf = new byte[65536];
@@ -615,7 +622,7 @@ namespace V380Decoder.src
                         break;
                     }
 
-                    if (!initialMediaReceived && sessionMediaFrames > 0)
+                    if (!initialMediaReceived && Volatile.Read(ref sessionMediaFrames) > 0)
                     {
                         initialMediaReceived = true;
                         initialMedia.CancelAfter(Timeout.Infinite);
@@ -640,7 +647,7 @@ namespace V380Decoder.src
                     if (payLen == 0 || payLen > 20000 || totalFrame == 0 || curFrame >= totalFrame)
                     {
                         monitoring.InvalidHeader();
-                        if (type is 0x1A or 0x16) audioAssembler.Discard();
+                        if (type is 0x1A or 0x16 or 0x18) audioAssembler.Discard();
                         if (type == 0x09) jpegAssembler.Discard();
                         Console.Error.WriteLine($"[SKIP] invalid header type=0x{type:X2} total={totalFrame} cur={curFrame} len={payLen}");
                         continue;
@@ -678,9 +685,8 @@ namespace V380Decoder.src
                         continue;
                     }
 
-                    // 0x1A is legacy PCMA. Type 0x16 can carry IMA ADPCM;
-                    // select its media offset before decrypting, not after.
-                    if (type is 0x1A or 0x16)
+                    // PCMA (0x1A), IMA ADPCM (0x16), or experimental ADTS AAC (0x18).
+                    if (type is 0x1A or 0x16 or 0x18)
                     {
                         if (mode == OutputMode.Video) continue;
                         if (audioAssembler.TryAppend(
@@ -805,8 +811,21 @@ namespace V380Decoder.src
 
         internal void ResetAudioDecoder()
         {
-            audioPayloadDecoder.Reset();
-            nextAudioDiagnostic = 0;
+            lock (audioGate)
+            {
+                audioPayloadDecoder.Reset();
+                aacPayloadDecoder.Reset();
+                StopAacWorker();
+                lastAudioType = null;
+            }
+        }
+
+        // Called with audioGate held; never wait for the worker here.
+        private void StopAacWorker()
+        {
+            var previous = aacWorker;
+            aacWorker = null;
+            previous?.Stop();
         }
 
         internal void HandleAudioFrame(
@@ -817,56 +836,110 @@ namespace V380Decoder.src
             RtspServer rtsp,
             Stream stdout)
         {
-            // In video-only mode do not assemble, decrypt, or decode audio.
             if (outputMode == OutputMode.Video) return;
-
-            AudioOutputFormat format = outputMode == OutputMode.Audio ? audioFormat : RtspAudio.OutputFormat(rtsp?.AudioCodec ?? StreamAudioCodec);
-            byte[] payload;
-            bool changed = false;
-            bool success = rawType switch
+            lock (audioGate)
             {
-                0x16 => audioPayloadDecoder.TryDecodeIma(full, needDecrypt, out payload, out changed, format),
-                0x1A => audioPayloadDecoder.TryDecodeLegacy(full, needDecrypt, format, out payload),
-                _ => RejectUnknownAudio(out payload)
-            };
-            if (!success)
-            {
-                monitoring.AudioSkipped();
-                var status = audioPayloadDecoder.Status;
-                if (status is not (AudioDecodeStatus.AwaitingConfirmation or AudioDecodeStatus.Duplicate) &&
-                    Environment.TickCount64 >= nextAudioDiagnostic)
+                if (audioDisposed) return;
+                if (lastAudioType != rawType)
                 {
-                    Console.Error.WriteLine($"[AUDIO] rejected type=0x{rawType:X2} reason={status} bytes={full?.Length ?? 0} " +
-                        $"communicationVersion={communicationVersion}; supported: PCMA or mono IMA 256-byte blocks at 8 kHz");
-                    nextAudioDiagnostic = Environment.TickCount64 + 15000;
+                    ResetAudioDecoder(); // discard buffered AAC on a codec transition
+                    lastAudioType = rawType;
                 }
-                return;
-            }
-
-            // A raw stdout stream has no codec signaling. Never silently mix
-            // G.711 and IMA blocks if a camera changes format during reconnect.
-            if (format == AudioOutputFormat.Native)
-            {
-                if (nativeOutputType.HasValue && nativeOutputType.Value != rawType)
+                AudioOutputFormat format = outputMode == OutputMode.Audio ? audioFormat :
+                    RtspAudio.OutputFormat(rtsp?.AudioCodec ?? StreamAudioCodec);
+                byte[] payload;
+                bool changed = false;
+                bool success = rawType switch
+                {
+                    0x16 => audioPayloadDecoder.TryDecodeIma(full, needDecrypt, out payload, out changed, format),
+                    0x18 => aacPayloadDecoder.TryExtract(full, needDecrypt, out payload, out changed),
+                    0x1A => audioPayloadDecoder.TryDecodeLegacy(full, needDecrypt, format, out payload),
+                    _ => RejectUnknownAudio(out payload)
+                };
+                if (!success)
                 {
                     monitoring.AudioSkipped();
-                    if (Environment.TickCount64 >= nextAudioDiagnostic)
+                    var status = rawType == 0x18 ? aacPayloadDecoder.Status : audioPayloadDecoder.Status;
+                    if (rawType == 0x18 && status != AudioDecodeStatus.Duplicate) StopAacWorker();
+                    if (status is not (AudioDecodeStatus.AwaitingConfirmation or AudioDecodeStatus.Duplicate))
+                        AudioDiagnostic($"rejected type=0x{rawType:X2} reason={status} bytes={full?.Length ?? 0} " +
+                            $"communicationVersion={communicationVersion}; supported: PCMA, mono IMA or AAC-LC ADTS at 8 kHz");
+                    return;
+                }
+
+                // Raw stdout has no codec signaling. Never silently mix codecs.
+                if (format == AudioOutputFormat.Native)
+                {
+                    if (nativeOutputType.HasValue && nativeOutputType.Value != rawType)
                     {
-                        Console.Error.WriteLine("[AUDIO] native format changed; refusing mixed codecs on stdout");
-                        nextAudioDiagnostic = Environment.TickCount64 + 15000;
+                        monitoring.AudioSkipped();
+                        AudioDiagnostic("native format changed; refusing mixed codecs on stdout");
+                        return;
+                    }
+                    if (!nativeOutputType.HasValue)
+                        Console.Error.WriteLine($"[AUDIO] native output={AudioOutput.Describe(format, rawType)}");
+                    nativeOutputType = rawType;
+                }
+
+                if (changed)
+                {
+                    int header = rawType == 0x18 ? aacPayloadDecoder.HeaderSize : audioPayloadDecoder.HeaderSize;
+                    bool decrypt = rawType == 0x18 ? aacPayloadDecoder.Decrypts : audioPayloadDecoder.Decrypts;
+                    string codec = rawType == 0x18 ? "AAC-LC ADTS" : "IMA-ADPCM";
+                    Console.Error.WriteLine($"[AUDIO] type=0x{rawType:X2} codec={codec} header={header} " +
+                        $"decrypt={decrypt} output={AudioOutput.Describe(format, rawType)}");
+                }
+
+                if (rawType == 0x18 && format != AudioOutputFormat.Native)
+                {
+                    if (changed) StopAacWorker();
+                    if (aacWorker == null && Environment.TickCount64 >= nextAacStart)
+                    {
+                        nextAacStart = Environment.TickCount64 + 5000;
+                        AacPcmDecoder worker = null;
+                        worker = new AacPcmDecoder(pcm =>
+                        {
+                            lock (audioGate)
+                            {
+                                // A late sample from an old stream must not reach
+                                // the new connection or a different audio codec.
+                                if (audioDisposed || aacWorker != worker) return;
+                                PublishAudio(0x18, null, AacPcmDecoder.ConvertPcm(pcm, format),
+                                    format, outputMode, rtsp, stdout);
+                            }
+                        });
+                        aacWorker = worker;
+                    }
+                    if (aacWorker == null)
+                    {
+                        monitoring.AudioSkipped();
+                        return;
+                    }
+                    if (!aacWorker.TryWrite(payload))
+                    {
+                        monitoring.AudioSkipped();
+                        AudioDiagnostic("AAC decoder unavailable, stopped or overloaded; audio muted until retry (FFmpeg AAC decoding required)");
+                        nextAacStart = Environment.TickCount64 + 5000;
+                        StopAacWorker();
+                        aacPayloadDecoder.Reset();
                     }
                     return;
                 }
-                if (!nativeOutputType.HasValue)
-                    Console.Error.WriteLine($"[AUDIO] native output={AudioOutput.Describe(format, rawType == 0x16)}");
-                nativeOutputType = rawType;
+
+                PublishAudio(rawType, full, payload, format, outputMode, rtsp, stdout);
             }
+        }
 
-            if (changed)
-                Console.Error.WriteLine(
-                    $"[AUDIO] type=0x16 codec=IMA-ADPCM header={audioPayloadDecoder.HeaderSize} " +
-                    $"decrypt={audioPayloadDecoder.Decrypts} output={AudioOutput.Describe(format, true)}");
+        private void AudioDiagnostic(string message)
+        {
+            if (Environment.TickCount64 < nextAudioDiagnostic) return;
+            Console.Error.WriteLine($"[AUDIO] {message}");
+            nextAudioDiagnostic = Environment.TickCount64 + 15000;
+        }
 
+        private void PublishAudio(byte rawType, byte[] full, byte[] payload,
+            AudioOutputFormat format, OutputMode outputMode, RtspServer rtsp, Stream stdout)
+        {
             monitoring.AudioDecoded(payload.Length, CameraMonitoring.AudioCodecName(rawType, format));
 
             if (outputMode == OutputMode.Audio)
@@ -877,13 +950,15 @@ namespace V380Decoder.src
                 return;
             }
 
+            // AAC is normalized into fixed-size PCM sample groups. RTP uses
+            // sample counts, not the original transport frame identity.
             rtsp?.PushAudio(new FrameData
             {
                 RawType = rawType,
-                FrameId = ReadUInt32LE(full, 0),
-                FrameType = ReadUInt16LE(full, 4),
-                FrameRate = ReadUInt16LE(full, 6),
-                Timestamp = ReadUInt64LE(full, 8),
+                FrameId = full == null ? 0 : ReadUInt32LE(full, 0),
+                FrameType = full == null ? (ushort)0 : ReadUInt16LE(full, 4),
+                FrameRate = full == null ? (ushort)0 : ReadUInt16LE(full, 6),
+                Timestamp = full == null ? 0 : ReadUInt64LE(full, 8),
                 Payload = payload
             });
         }
@@ -891,8 +966,13 @@ namespace V380Decoder.src
         private void RecordSessionFrame()
         {
             relayRefresh.MediaReceived();
-            if (sessionMediaFrames < ReconnectBackoff.HealthyFrameCount)
-                sessionMediaFrames++;
+            // The AAC worker may publish concurrently with the receive loop.
+            int seen;
+            do
+            {
+                seen = Volatile.Read(ref sessionMediaFrames);
+                if (seen >= ReconnectBackoff.HealthyFrameCount) return;
+            } while (Interlocked.CompareExchange(ref sessionMediaFrames, seen + 1, seen) != seen);
         }
 
         private bool RejectUnknownAudio(out byte[] payload)
@@ -1216,6 +1296,11 @@ namespace V380Decoder.src
 
         public void Dispose()
         {
+            lock (audioGate)
+            {
+                audioDisposed = true;
+                StopAacWorker();
+            }
             lock (sirenLock)
             {
                 // Best effort: stop an active siren while the stream is still open.

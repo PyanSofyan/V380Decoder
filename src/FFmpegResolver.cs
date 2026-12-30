@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace V380Decoder.src;
 
-internal sealed record FFmpegInstallation(string Path, bool H264Snapshots, bool HevcSnapshots, bool H264Compatibility, bool MjpegCompatibility = false)
+internal sealed record FFmpegInstallation(string Path, bool H264Snapshots, bool HevcSnapshots, bool H264Compatibility, bool MjpegCompatibility = false, bool AacAudio = false)
 {
     internal bool Snapshots => H264Snapshots || HevcSnapshots;
 }
@@ -56,10 +56,10 @@ internal static class FFmpegResolver
             string encoders = Query(path, "-encoders");
             string decoders = Query(path, "-decoders");
             if (encoders == null || decoders == null) return null;
-            bool Has(string output, string codec) => Regex.IsMatch(output, @"(?m)^\s*V[.A-Z]{5}\s+" + codec + @"\s");
+            bool Has(string output, string codec, char kind = 'V') => Regex.IsMatch(output, @"(?m)^\s*" + kind + @"[.A-Z]{5}\s+" + codec + @"\s");
             bool h264 = Has(decoders, "h264"), hevc = Has(decoders, "hevc"), jpeg = Has(encoders, "mjpeg");
             bool x264 = Has(encoders, "libx264");
-            return new(path, h264 && jpeg, hevc && jpeg, hevc && x264, Has(decoders, "mjpeg") && x264);
+            return new(path, h264 && jpeg, hevc && jpeg, hevc && x264, Has(decoders, "mjpeg") && x264, Has(decoders, "aac", 'A') && Has(encoders, "pcm_s16le", 'A'));
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
         { return null; }

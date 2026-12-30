@@ -62,7 +62,16 @@ still depends on the firmware; additional physical-camera testing is welcome.
 Legacy `0x1A` G.711 A-law (PCMA) audio is preserved. For `0x16` audio,
 the decoder accepts complete 256-byte mono IMA/DVI ADPCM blocks at 8 kHz,
 detects the 16/18/20-byte transport header before decryption, and converts
-each block to 505 samples for RTSP. FFmpeg is not needed for audio.
+each block to 505 samples for RTSP. FFmpeg is not needed for G.711 or IMA audio.
+Experimental `0x18` AAC-LC support accepts complete ADTS access units at
+8 kHz mono (one raw data block per ADTS frame). Both clear and partially
+AES-encrypted payloads are validated before decoding; unsupported AAC profiles,
+sample rates, channel layouts and partial ADTS frames are rejected. Native
+ADTS stdout does not need FFmpeg. For the normalized formats, a bounded,
+persistent FFmpeg decoder converts AAC to PCM for the existing audio pipeline.
+A missing or failed decoder mutes AAC without interrupting video; buffered
+audio is discarded on discontinuity or overload (at most 16 outstanding AAC access units, about 2 seconds). Physical camera confirmation
+of this experimental AAC layout is still pending.
 
 The decoder requires two distinct, consecutive, unambiguous frames with the
 same layout; duplicate identities do not confirm a format. Invalid blocks,
@@ -81,13 +90,13 @@ are 8 kHz mono.
 | `pcma` (default) | G.711 A-law | PCMA, PT 8, 64 kbit/s |
 | `pcmu` | G.711 μ-law | PCMU, PT 0, 64 kbit/s |
 | `pcm` | Signed 16-bit little-endian PCM | L16 (signed 16-bit big-endian), PT 98, 128 kbit/s |
-| `native` | Decrypted PCMA for 0x1A or validated raw 256-byte IMA blocks for 0x16 | Not supported |
+| `native` | Decrypted PCMA for 0x1A, validated raw 256-byte IMA blocks for 0x16, or ADTS AAC-LC for 0x18 | Not supported |
 
 For example, pipe PCM to `ffplay -f s16le -ar 8000 -ac 1 -i pipe:0`.
 Native output has no container header or codec signaling; inspect the
 startup audio diagnostic and use a decoder appropriate to the format.
 If the camera changes codec, native output refuses to mix codecs in
-the same stdout stream. The default PCMA normalizes both codecs; callers
+the same stdout stream. The default PCMA normalizes supported codecs; callers
 that previously consumed raw 0x16 data can explicitly select native.
 ONVIF Media1 announces PCMA and PCMU as G711; SDP distinguishes them.
 PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
@@ -130,7 +139,7 @@ The following additional software/firmware combinations were tested by [Aspirant
 ## Requirements
 
 - .NET 10 SDK (for building from source)
-- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; optional for native RTSP-only use)
+- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; required for AAC conversion; optional for native H.264/H.265 RTSP and G.711/IMA audio)
 
 ## Command Line Arguments
 
@@ -745,7 +754,7 @@ The resolver checks an explicit `--ffmpeg-path` / `V380_FFMPEG_PATH` first,
 then the application directory, then absolute directories in PATH. An invalid
 explicit override fails startup rather than silently selecting another binary.
 
-Without FFmpeg, native H.264/H.265 RTSP and audio remain available. Snapshot
+Without FFmpeg, native H.264/H.265 RTSP and G.711/IMA audio remain available; AAC is available only as native ADTS stdout. Snapshot
 and MJPEG routes for H.264/H.265 sources return HTTP 503 rather than silently waiting, and ONVIF
 reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
 HEVC-to-H.264 and MJPEG-to-H.264 compatibility require FFmpeg with libx264 and the respective decoder.

@@ -207,6 +207,57 @@ public class AudioPipelineTests
         finally { server.Dispose(); }
     }
 
+    [Theory]
+    [InlineData(RtspAudioCodec.Pcma, 8, 1)]
+    [InlineData(RtspAudioCodec.Pcmu, 0, 1)]
+    [InlineData(RtspAudioCodec.L16, 98, 2)]
+    public async Task AacToRtpUsesNegotiatedCodecAndSampleClock(RtspAudioCodec codec, int pt, int sampleBytes)
+    {
+        Assert.True(FFmpegResolver.Current?.AacAudio == true);
+        using var client = Client(OutputMode.Rtsp, AudioOutputFormat.Pcma, codec);
+        var server = new RtspServer(0, false, "", "", codec);
+        RtspSdpTests.Prime(server);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        server.Start();
+        try
+        {
+            using var video = new TcpClient();
+            using var audio = new TcpClient();
+            await video.ConnectAsync(IPAddress.Loopback, server.BoundPort, deadline.Token);
+            await audio.ConnectAsync(IPAddress.Loopback, server.BoundPort, deadline.Token);
+            NetworkStream v = video.GetStream(), a = audio.GetStream();
+            await Request(v, "SETUP rtsp://localhost/live/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=6-7\r\n\r\n", deadline.Token);
+            await Request(a, "SETUP rtsp://localhost/live/trackID=1 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=10-11\r\n\r\n", deadline.Token);
+            await Request(v, "PLAY rtsp://localhost/live RTSP/1.0\r\nCSeq: 2\r\n\r\n", deadline.Token);
+            await Request(a, "PLAY rtsp://localhost/live RTSP/1.0\r\nCSeq: 2\r\n\r\n", deadline.Token);
+            await Request(v, "OPTIONS rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n", deadline.Token);
+            await Request(a, "OPTIONS rtsp://localhost/live RTSP/1.0\r\nCSeq: 3\r\n\r\n", deadline.Token);
+
+            for (uint id = 1; id <= 2; id++)
+                client.HandleAudioFrame(0x18, AacAudioTests.Frame(id, AacAudioTests.Adts, encrypted: true),
+                    true, OutputMode.Rtsp, server, null);
+
+            uint clock = 0;
+            ushort sequence = 0;
+            while (clock < 4096)
+            {
+                var (channel, rtp) = await ReadRtp(a, deadline.Token);
+                Assert.Equal(10, channel);
+                Assert.Equal(pt, rtp[1] & 127);
+                Assert.Equal(sequence++, BinaryPrimitives.ReadUInt16BigEndian(rtp.AsSpan(2)));
+                Assert.Equal(clock, BinaryPrimitives.ReadUInt32BigEndian(rtp.AsSpan(4)));
+                Assert.Equal(0, (rtp.Length - 12) % sampleBytes);
+                clock += (uint)((rtp.Length - 12) / sampleBytes);
+            }
+            Assert.Equal(4096u, clock);
+            server.PushVideo(new FrameData { Payload = [0,0,0,1,0x65,0x11], Codec = VideoCodec.H264, FrameRate = 12 });
+            var (videoChannel, videoRtp) = await ReadRtp(v, deadline.Token);
+            Assert.Equal(6, videoChannel);
+            Assert.Equal(96, videoRtp[1] & 127);
+        }
+        finally { client.ResetAudioDecoder(); server.Dispose(); }
+    }
+
     private static V380Client Client(OutputMode mode, AudioOutputFormat format, RtspAudioCodec codec = RtspAudioCodec.Pcma) =>
         new("127.0.0.1", 8800, 1, "test", "test", SourceStream.Lan, mode, false, format, codec);
 

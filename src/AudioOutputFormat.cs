@@ -14,6 +14,10 @@ namespace V380Decoder.src
             _ => throw new ArgumentException("--audio-format must be pcma, pcmu, pcm, or native.")
         };
 
+        public static string Describe(AudioOutputFormat format, byte rawType) =>
+            format == AudioOutputFormat.Native && rawType == 0x18
+                ? "AAC-LC/8000/1 (ADTS)" : Describe(format, rawType == 0x16);
+
         public static string Describe(AudioOutputFormat format, bool ima) => format switch
         {
             AudioOutputFormat.Pcm => "PCM16LE/8000/1",

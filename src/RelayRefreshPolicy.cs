@@ -34,7 +34,7 @@ internal sealed class RelayRefreshPolicy
 
     internal void MediaReceived()
     {
-        if (Enabled) lastMedia = clock.GetTimestamp();
+        if (Enabled) Interlocked.Exchange(ref lastMedia, clock.GetTimestamp());
     }
 
     internal void SessionStarted()
@@ -71,7 +71,7 @@ internal sealed class RelayRefreshPolicy
     {
         if (!Enabled) return false;
         long now = clock.GetTimestamp();
-        return CooldownElapsed(now) && clock.GetElapsedTime(lastMedia, now) >= interval;
+        return CooldownElapsed(now) && clock.GetElapsedTime(Volatile.Read(ref lastMedia), now) >= interval;
     }
 
     internal RelayRefreshReason ReasonForReconnect()
@@ -79,7 +79,7 @@ internal sealed class RelayRefreshPolicy
         if (!Enabled) return RelayRefreshReason.None;
         long now = clock.GetTimestamp();
         if (!CooldownElapsed(now)) return RelayRefreshReason.None;
-        if (clock.GetElapsedTime(lastMedia, now) >= interval) return RelayRefreshReason.MediaSilence;
+        if (clock.GetElapsedTime(Volatile.Read(ref lastMedia), now) >= interval) return RelayRefreshReason.MediaSilence;
         Prune(now);
         return failures.Count >= FailureThreshold && clock.GetElapsedTime(startedAt, now) >= StartupGrace
             ? RelayRefreshReason.ShortSessions : RelayRefreshReason.None;
