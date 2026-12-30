@@ -112,6 +112,15 @@ namespace V380Decoder.src
                 return Results.File(jpeg, "image/jpeg");
             });
 
+            if (rtsp?.NativeSubstream is { } nativeSub)
+                api.MapGet("/snapshot/sub", async (HttpContext ctx) =>
+                {
+                    var jpeg = await nativeSub.SnapshotAsync(ctx.RequestAborted);
+                    if (jpeg == null) return Results.Problem("Native SD snapshot is unavailable", statusCode: 503);
+                    ctx.Response.Headers.CacheControl = "no-cache";
+                    return Results.File(jpeg, "image/jpeg");
+                });
+
             if (enableMjpeg)
             {
                 Console.Error.WriteLine($"[MJPEG] http://{ipAddress}:{httpPort}/mjpeg");
@@ -152,6 +161,7 @@ namespace V380Decoder.src
                 api.MapPost("/api/quality/{quality}", (string quality, HttpContext ctx) =>
                 {
                     if (!secure) return Results.Problem("Changing quality requires --secure", statusCode: 403);
+                    if (rtsp?.NativeSubstream != null) return Results.Problem("Native substream mode keeps /live in HD", statusCode: 409);
                     // A non-simple header prevents cross-site browser forms from switching the live stream.
                     if (ctx.Request.Headers["X-V380-Quality"] != "change")
                         return Results.Problem("X-V380-Quality: change is required", statusCode: 400);
@@ -290,6 +300,22 @@ namespace V380Decoder.src
                     response = OnvifSoap.Fault("ActionNotSupported", "Camera video format is not available yet; retry after the camera connects");
                 }
             }
+            if (response == null && rtsp?.NativeSubstream is { } sub &&
+                request.Namespace is OnvifSoap.Media1 or OnvifSoap.Media2)
+            {
+                ctx.Items[OnvifMedia.NativeModeKey] = true;
+                if (rtsp.LastConfirmedVideoInfo is { } mainInfo) ctx.Items[OnvifMedia.MainInfoKey] = mainInfo;
+                bool needsVideo = request.Action is "GetProfiles" or "GetProfile" or "GetStreamUri" or
+                    "GetVideoEncoderConfigurations" or "GetVideoEncoderConfiguration" or
+                    "GetCompatibleVideoEncoderConfigurations" or "GetVideoEncoderConfigurationOptions" or "GetSnapshotUri";
+                // Explicit requests for the main profile never start a second camera session.
+                string profile = request.Parameter(request.Namespace == OnvifSoap.Media2 && request.Action == "GetProfiles" ? "Token" : "ProfileToken");
+                string configuration = request.Parameter("ConfigurationToken");
+                bool mainOnly = profile is "Profile_1" or "Profile_H264" ||
+                    configuration is "VideoEnc_1" or "VideoEnc_H264";
+                var info = needsVideo && !mainOnly ? await sub.ProbeAsync(ctx.RequestAborted) : sub.CachedInfo;
+                if (info != null) ctx.Items[OnvifMedia.SubInfoKey] = info;
+            }
             response ??= OnvifHandler.Dispatch(request, ctx, client, httpPort, rtspPort);
             response = request.FormatResponse(response);
             if (ctx.Response.StatusCode >= 400)
@@ -350,3 +376,4 @@ namespace V380Decoder.src
         }
     }
 }
+

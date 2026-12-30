@@ -37,7 +37,7 @@ namespace V380Decoder.src
     {
       string action = request.Action;
       var clock = ctx.Items[OnvifClock.ContextKey] as OnvifClock ?? new OnvifClock();
-      var info = camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12);
+      var info = ctx.Items[OnvifMedia.MainInfoKey] as VideoStreamInfo ?? camera?.StreamInfo ?? new VideoStreamInfo(VideoCodec.H264, 1280, 720, 12);
       string media = OnvifMedia.Handle(request, ctx, info, rtspPort, camera?.StreamAudioCodec ?? RtspAudioCodec.Pcma,
         camera?.snapshotManager.IsAvailable ?? true, camera == null || (info.Codec == VideoCodec.Mjpeg ? FFmpegResolver.Current?.MjpegCompatibility == true : FFmpegResolver.Current?.H264Compatibility == true), camera?.AacBitrateKbps ?? 0);
       if (media != null)
@@ -443,3 +443,4 @@ namespace V380Decoder.src
 
   }
 }
+

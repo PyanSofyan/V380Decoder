@@ -9,7 +9,12 @@ namespace V380Decoder.src
         private readonly int id;
         private readonly TcpClient tcp;
         private readonly NetworkStream ns;
-        private readonly RtspServer server;
+        private readonly RtspServer listenerServer;
+        private volatile RtspServer server;
+        internal RtspServer MediaSource => server;
+        private readonly object sourceGate = new();
+        private NativeSubstream.Lease sourceLease;
+        private bool sourcePinned, subRequested;
         private readonly bool secure;
         private bool authenticated;
         private Thread readThread, mediaThread;
@@ -66,7 +71,7 @@ namespace V380Decoder.src
 
         public RtspSession(int id, TcpClient tcp, RtspServer server, bool secure = false)
         {
-            this.id = id; this.tcp = tcp; this.server = server;
+            this.id = id; this.tcp = tcp; this.listenerServer = this.server = server;
             this.secure = secure;
             do { audioSsrc = (uint)Random.Shared.NextInt64(0, 1L << 32); } while (audioSsrc == videoSsrc);
             this.authenticated = !secure; // if not secure, auto-authenticate
@@ -106,6 +111,7 @@ namespace V380Decoder.src
                 videoUdp = audioUdp = null;
             }
             OnClose?.Invoke();
+            lock (sourceGate) { sourceLease?.Dispose(); sourceLease = null; }
         }
 
         // Consume complete RTSP messages and client RTCP interleaved frames.
@@ -241,6 +247,24 @@ namespace V380Decoder.src
 
             if (method is "DESCRIBE" or "SETUP")
             {
+                bool subSource = IsSubPath(url);
+                if (listenerServer.NativeSubstream != null)
+                {
+                    if (sourcePinned && subRequested != subSource)
+                    { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
+                    lock (sourceGate)
+                    {
+                        if (!alive) return;
+                        if (!sourcePinned && subSource)
+                        {
+                            sourceLease = listenerServer.NativeSubstream.Acquire();
+                            server = sourceLease.Server;
+                            tcp.ReceiveTimeout = 30000; // abandoned DESCRIBE must release the camera
+                        }
+                        subRequested = subSource;
+                        sourcePinned = true;
+                    }
+                }
                 string[] parts = Uri.TryCreate(url, UriKind.Absolute, out var target)
                     ? target.AbsolutePath.Split('/') : [];
                 bool h264 = parts.Contains("h264"), jpeg = parts.Contains("mjpeg");
@@ -261,13 +285,13 @@ namespace V380Decoder.src
                 case "DESCRIBE":
                     {
                         string sdp;
-                        bool sub = Uri.TryCreate(url, UriKind.Absolute, out var describeUri) &&
-                            describeUri.AbsolutePath.TrimEnd('/').EndsWith("/sub", StringComparison.Ordinal);
+                        bool sub = IsSubPath(url);
                         try { sdp = NegotiateVideo(sub); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         {
                             Console.Error.WriteLine($"[RTSP#{id}] Video stream unavailable: {ex.Message}");
                             Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n");
+                            if (sourceLease != null) Close();
                             break;
                         }
                         byte[] body = Encoding.UTF8.GetBytes(sdp);
@@ -277,6 +301,12 @@ namespace V380Decoder.src
                     }
 
                 case "SETUP":
+                    if (sourceLease != null && !videoNegotiated)
+                    {
+                        try { NegotiateVideo(true); }
+                        catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
+                        { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); Close(); break; }
+                    }
                     lock (mediaState)
                     {
                         if (!alive) return;
@@ -319,13 +349,15 @@ namespace V380Decoder.src
                     }
 
                 case "PLAY":
+                    if (listenerServer.NativeSubstream != null && sourcePinned && subRequested != IsSubPath(url))
+                    { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); break; }
                     if (server.QualityVideoPending && !videoSetup)
                     { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     if (!audioSetup && !videoSetup)
                     { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
                     if (videoSetup && (!videoNegotiated || WantsConversion))
                     {
-                        try { NegotiateVideo(false); }
+                        try { NegotiateVideo(subRequested); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
                         { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     }
@@ -338,6 +370,7 @@ namespace V380Decoder.src
                         // Enable enqueueing before the reply, but hold mediaState
                         // so no RTP is sent before the PLAY response (or RTP-Info).
                         playing = true;
+                        if (sourceLease != null) tcp.ReceiveTimeout = 0;
                         Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
                         if (mediaThread == null)
                         {
@@ -385,6 +418,15 @@ namespace V380Decoder.src
                 server.ReleaseUnusedCompatibility();
                 throw;
             }
+        }
+
+        internal static bool IsSubPath(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+            var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).ToList();
+            if (parts.Count > 0 && parts[^1].StartsWith("trackID=", StringComparison.Ordinal)) parts.RemoveAt(parts.Count - 1);
+            if (parts.Count > 0 && parts[^1] is "h264" or "mjpeg") parts.RemoveAt(parts.Count - 1);
+            return parts.Count > 0 && parts[^1] == "sub";
         }
 
         private static string WithoutUserInfo(string url)
@@ -711,3 +753,4 @@ namespace V380Decoder.src
         }
     }
 }
+
