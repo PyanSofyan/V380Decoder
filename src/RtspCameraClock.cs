@@ -21,7 +21,8 @@ internal sealed class RtspCameraClock
     private struct Track
     {
         internal int Count;
-        internal long FirstSource, FirstReceipt, LastSource, LastReceipt, AudioLead;
+        internal long FirstSource, FirstReceipt, LastSource, LastReceipt;
+        internal bool RepeatedTimestamp;
         internal long Offset => LastReceipt - LastSource;
         internal bool Confirmed => Count >= 10 &&
             LastSource - FirstSource >= MinObservation &&
@@ -31,6 +32,7 @@ internal sealed class RtspCameraClock
 
     private Track video, audio;
     private readonly RtspAudioClockHistory audioHistory = new();
+    private readonly RtspAudioCadenceWindow audioCadence = new(MaxAudioCadenceError);
     private ulong origin;
     private long offset;
     internal bool Active { get; private set; }
@@ -47,6 +49,7 @@ internal sealed class RtspCameraClock
     private void ResetValidation()
     {
         video = audio = default;
+        audioCadence.Clear();
         origin = 0;
         offset = 0;
         Active = false;
@@ -61,7 +64,7 @@ internal sealed class RtspCameraClock
         if (isVideo || audioSamples == 0)
             return MapCore(isVideo, sourceMs, receipt, audioSamples, out _);
 
-        long leadBefore = audio.AudioLead;
+        long leadBefore = audioCadence.BalanceTicks;
         bool wasActive = Active;
         long mapped = MapCore(false, sourceMs, receipt, audioSamples, out long? leadAfter);
         audioHistory.Add(sourceMs, receipt, audioSamples, AudioDurationTicks(audioSamples),
@@ -99,13 +102,17 @@ internal sealed class RtspCameraClock
         if (current.Count != 0)
         {
             long delta = source - current.LastSource;
-            if (delta <= 0)
+            // Batched audio can carry one repeated timestamp. Keep video
+            // strictly increasing, reject backward audio values, and reject
+            // a second consecutive zero delta (stalled audio source clock).
+            if (delta < 0 || (delta == 0 &&
+                (isVideo || audioSamples == 0 || current.RepeatedTimestamp)))
             {
                 // Capture audio context before restarting, without updating
-                // cadence for a duplicate or backward source timestamp.
+                // cadence for the rejected source timestamp.
                 CameraClockAudioDiagnostic? audioDiagnostic = !isVideo && audioSamples != 0
                     ? new CameraClockAudioDiagnostic(audioSamples, AudioDurationTicks(audioSamples),
-                        delta, receipt - current.LastReceipt, current.AudioLead)
+                        delta, receipt - current.LastReceipt, audioCadence.BalanceTicks)
                     : null;
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0,
@@ -121,6 +128,7 @@ internal sealed class RtspCameraClock
             if (arrival > MaxTrackGap)
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.ReceiptGap, isVideo, arrival, MaxTrackGap));
+            current.RepeatedTimestamp = delta == 0;
         }
         if (other.Count != 0)
         {
@@ -134,21 +142,37 @@ internal sealed class RtspCameraClock
                     CameraClockDiagnostic.Relative(CameraClockReason.CrossTrackSkew, isVideo, skew, MaxBehind));
         }
 
-        // The IMA block length is already validated by the decoder.
-        // Reject a clock whose elapsed time cannot account for the decoded
-        // samples. Gaps are allowed; do not bank arbitrary gap credit.
+        // Compare durations over a bounded rolling window instead of
+        // discarding the time surplus from a long interval before a burst.
+        // Real missing-audio gaps remain allowed; window surplus expires
+        // after 32 intervals. A separate bounded signed balance detects
+        // sustained drift below the rolling-window threshold.
         if (!isVideo && current.Count != 0 && audioSamples != 0)
         {
             long duration = AudioDurationTicks(audioSamples);
             long sourceDelta = source - current.LastSource;
-            long leadBefore = current.AudioLead;
-            current.AudioLead = Math.Max(0, leadBefore + duration - sourceDelta);
-            leadAfter = current.AudioLead;
-            if (current.AudioLead > MaxAudioCadenceError)
+            long leadBefore = audioCadence.BalanceTicks;
+            long sustainedBefore = audioCadence.SustainedBalanceTicks;
+            long balance = audioCadence.Add(duration, sourceDelta);
+            leadAfter = balance;
+
+            // Do not reject an incomplete startup window in the middle of
+            // a burst. Enforce the bound once the window is full, before
+            // initial confirmation is possible, and throughout active mode.
+            bool ready = audioCadence.IsFull || Active ||
+                (source - current.FirstSource >= MinObservation &&
+                    receipt - current.FirstReceipt >= MinObservation);
+            if (ready && (balance > MaxAudioCadenceError ||
+                audioCadence.SustainedBalanceTicks > MaxAudioCadenceError))
+            {
+                bool sustainedOnly = balance <= MaxAudioCadenceError;
+                long observed = sustainedOnly ? audioCadence.SustainedBalanceTicks : balance;
                 return Restart(isVideo, raw, receipt,
-                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead,
+                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, observed,
                         MaxAudioCadenceError, new CameraClockAudioDiagnostic(audioSamples, duration,
-                            sourceDelta, receipt - current.LastReceipt, leadBefore)));
+                            sourceDelta, receipt - current.LastReceipt, leadBefore,
+                            sustainedOnly ? balance : null, sustainedOnly ? sustainedBefore : null)));
+            }
         }
 
         if (current.Count == 0)

@@ -14,7 +14,8 @@ internal enum CameraClockReason
 
 // Additional context for audio timing failures, in relative time only.
 internal readonly record struct CameraClockAudioDiagnostic(uint Samples, long DurationTicks,
-    long SourceDeltaTicks, long ReceiptDeltaTicks, long LeadBeforeTicks);
+    long SourceDeltaTicks, long ReceiptDeltaTicks, long LeadBeforeTicks,
+    long? WindowBalanceTicks = null, long? SustainedBeforeTicks = null);
 
 internal readonly record struct CameraClockDiagnostic(CameraClockReason Reason, bool? Video = null,
     double? ObservedMs = null, double? LimitMs = null, CameraClockAudioDiagnostic? Audio = null)
@@ -43,6 +44,9 @@ internal readonly record struct CameraClockDiagnostic(CameraClockReason Reason, 
                 + " source_delta_ms=" + FormatMs(audio.SourceDeltaTicks)
                 + " receipt_delta_ms=" + FormatMs(audio.ReceiptDeltaTicks)
                 + " audio_lead_before_ms=" + FormatMs(audio.LeadBeforeTicks);
+            if (audio.WindowBalanceTicks is { } window && audio.SustainedBeforeTicks is { } sustained)
+                text += " cadence_scope=drift window_balance_ms=" + FormatMs(window)
+                    + " drift_before_ms=" + FormatMs(sustained);
         }
         return text;
     }
