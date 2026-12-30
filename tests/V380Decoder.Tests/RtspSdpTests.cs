@@ -29,7 +29,7 @@ public class RtspSdpTests
             VideoCodec.Mjpeg => RtpJpegTests.Fixture(),
             _ => high
                 ? Annex(HighSps, HighPps, Convert.FromHexString("6588840033fffef6ecbe053614c85097112cc5da4a703e2cbba739a92423accaa0b0833680004841bd"))
-                : Annex(Sps, Pps, Convert.FromHexString("6588840cf2628000b0bc9c9c9d75d75d75d75d75e"))
+                : Annex(Sps, Pps, Convert.FromHexString("6588840cf2628000b0bc9c9c9d75d75d75d75d75d75e"))
         }));
 
     [Theory]
