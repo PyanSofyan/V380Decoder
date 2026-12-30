@@ -743,10 +743,18 @@ namespace V380Decoder.src
             VideoCodec codec = rawType == 0x09 ? VideoCodec.Mjpeg : rawType is 0x28 or 0x29 ? VideoCodec.H265 : VideoCodec.H264;
             byte[] payload;
             bool decoded;
+            VideoDecryptMode jpegDecryptMode = VideoDecryptMode.None;
             if (codec == VideoCodec.Mjpeg)
             {
-                decoded = JpegPayloadDecoder.TryDecode(full, out payload, out int width, out int height);
-                if (decoded) { frameWidth = width; frameheight = height; }
+                decoded = JpegPayloadDecoder.TryDecode(full, needDecrypt, communicationVersion, aesKey,
+                    out payload, out int width, out int height, out jpegDecryptMode);
+                if (decoded)
+                {
+                    frameWidth = width;
+                    frameheight = height;
+                    int padding = full.Length - 16 - payload.Length;
+                    if (padding > 0) LogUtils.debug($"[JPEG] trimmed {padding} trailing padding bytes");
+                }
             }
             else decoded = TryExtractVideoPayload(full, codec, needDecrypt, out payload);
             if (!decoded)
@@ -781,7 +789,7 @@ namespace V380Decoder.src
 
             UpdateVideoInfo(payload, codec, frameRate, isKeyframe);
             monitoring.VideoDecoded(payload.Length, isKeyframe,
-                codec == VideoCodec.Mjpeg ? "None" : videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
+                codec == VideoCodec.Mjpeg ? jpegDecryptMode.ToString() : videoPayloadDecoder.SelectedMode?.ToString() ?? "unknown",
                 codec == VideoCodec.Mjpeg ? 16 : videoPayloadDecoder.SelectedHeaderSize,
                 codec == VideoCodec.Mjpeg ? 0 : videoPayloadDecoder.LastScore);
             snapshotManager.UpdateFrame(

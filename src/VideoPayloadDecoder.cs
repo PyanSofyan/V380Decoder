@@ -147,7 +147,7 @@ namespace V380Decoder.src
 
             var decoded = new byte[frame.Length - headerSize];
             Array.Copy(frame, headerSize, decoded, 0, decoded.Length);
-            Decrypt(decoded, mode);
+            DecryptPayload(decoded, aesKey, mode);
 
             int leadingBytes = AnnexB.FindStartCode(decoded, 0);
             if (!AnnexB.TryNormalize(decoded, out payload))
@@ -171,7 +171,7 @@ namespace V380Decoder.src
                    (codec == VideoCodec.H264 && leadingBytes < LegacyH264PaddingLimit);
         }
 
-        private void Decrypt(byte[] data, VideoDecryptMode mode)
+        internal static void DecryptPayload(byte[] data, byte[] aesKey, VideoDecryptMode mode)
         {
             if (mode == VideoDecryptMode.None) return;
 
