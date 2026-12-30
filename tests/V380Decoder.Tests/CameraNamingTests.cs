@@ -113,6 +113,7 @@ public class CameraNamingTests
         await receiver.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         using var sender = await listener.AcceptTcpClientAsync();
         var server = new RtspServer(0, false, "", "", RtspAudioCodec.Pcmu, cameraName: configured);
+        RtspSdpTests.Prime(server);
         var session = new RtspSession(1, sender, server);
         session.Start();
         try

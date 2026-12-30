@@ -129,6 +129,7 @@ public class AudioPipelineTests
     {
         using var client = Client(OutputMode.Rtsp, AudioOutputFormat.Native, codec); // stdout format is independent.
         var server = new RtspServer(0, false, "", "", codec);
+        RtspSdpTests.Prime(server);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         server.Start();
         try

@@ -446,6 +446,18 @@ RTSP selects a wire format when negotiating the session:
 | `/live/mjpeg` | Native RFC 2435 JPEG, or RTSP 503 if unavailable (no transcoding) |
 | `/live/h264`, `/live/h264/sub` | H.264, using one shared on-demand FFmpeg encoder if needed |
 
+RTSP waits up to three seconds for a known source format and matching
+H.264 SPS/PPS or HEVC VPS/SPS/PPS before replying to DESCRIBE (or video PLAY
+without prior DESCRIBE). JPEG does not need Annex-B parameter sets. If the
+source is still unavailable, the server replies with RTSP 503 and
+`Retry-After: 3`; the client may retry on the same connection. Conversion
+can additionally take up to eight seconds to produce its own H.264 data.
+SDP advertises only the selected codec and its actual parameter sets;
+there is no speculative multi-codec SDP. A camera disconnect, quality
+change or changed codec/parameter sets invalidates the old video description:
+clients with negotiated video reconnect, while pending DESCRIBEs can wait
+for fresh data. Audio-only PLAY does not require the initial video SDP.
+
 Native RTP/JPEG uses payload type 26, 90 kHz timestamps and RFC 2435 types
 0/1/64/65 (4:2:2 or 4:2:0, baseline, standard Huffman tables, dimensions
 divisible by eight and no larger than 2040). The original compressed scan

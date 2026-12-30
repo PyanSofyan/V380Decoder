@@ -2,8 +2,12 @@ namespace V380Decoder.src
 {
     internal static class HevcSpsParser
     {
-        public static bool TryGetDimensions(byte[] nal, out int width, out int height)
+        public static bool TryGetDimensions(byte[] nal, out int width, out int height) =>
+            TryGetDimensions(nal, out width, out height, out _, out _);
+
+        internal static bool TryGetDimensions(byte[] nal, out int width, out int height, out int sequenceId, out int videoId)
         {
+            sequenceId = videoId = 0;
             width = 0;
             height = 0;
             if (nal == null || nal.Length < 4 || ((nal[0] >> 1) & 0x3F) != 33)
@@ -12,7 +16,7 @@ namespace V380Decoder.src
             byte[] rbsp = RemoveEmulationPreventionBytes(nal, 2);
             var bits = new BitReader(rbsp);
 
-            if (!bits.TryReadBits(4, out _) ||
+            if (!bits.TryReadBits(4, out uint vpsId) ||
                 !bits.TryReadBits(3, out uint maxSubLayersMinus1) ||
                 maxSubLayersMinus1 > 6 ||
                 !bits.TryReadBits(1, out _) ||
@@ -71,6 +75,8 @@ namespace V380Decoder.src
                 displayHeight < 16)
                 return false;
 
+            sequenceId = (int)spsId;
+            videoId = (int)vpsId;
             width = (int)displayWidth;
             height = (int)displayHeight;
             return true;

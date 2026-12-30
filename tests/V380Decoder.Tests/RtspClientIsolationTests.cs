@@ -137,6 +137,7 @@ public class RtspClientIsolationTests
         using var sender = await listener.AcceptTcpClientAsync(limit.Token);
         sender.SendBufferSize = 4096;
         var server = new RtspServer(0, false, "", "");
+        RtspSdpTests.Prime(server);
         var session = new RtspSession(1, sender, server);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int notifications = 0;
@@ -179,6 +180,7 @@ public class RtspClientIsolationTests
         sender.NoDelay = true;
         sender.SendBufferSize = 4096;
         var server = new RtspServer(0, false, "", "");
+        RtspSdpTests.Prime(server, codec);
         var session = new RtspSession(1, sender, server);
         session.Start();
         try
@@ -269,6 +271,7 @@ public class RtspClientIsolationTests
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         CancellationToken ct = limit.Token;
         var server = new RtspServer(0, false, "", "");
+        RtspSdpTests.Prime(server);
         server.Start();
         using var slow = new TcpClient { ReceiveBufferSize = 4096 };
         using var fast = new TcpClient();

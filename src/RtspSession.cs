@@ -28,6 +28,7 @@ namespace V380Decoder.src
         private volatile RtspVideoSelection videoSelection;
         private volatile bool videoRequested;
         private bool routePinned, videoNegotiated;
+        internal bool HasNegotiatedVideo => alive && videoRequested;
         internal bool WantsConversion => alive && videoRequested && videoSelection == RtspVideoSelection.ConvertedH264;
         internal bool WantsNativeJpeg => alive && videoRequested && videoSelection == RtspVideoSelection.Jpeg;
 
@@ -272,11 +273,11 @@ namespace V380Decoder.src
                     }
 
                 case "PLAY":
-                    if (server.QualityVideoPending)
+                    if (server.QualityVideoPending && !videoSetup)
                     { Send($"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\nRetry-After: 3\r\n\r\n"); break; }
                     if (!audioSetup && !videoSetup)
                     { Send($"RTSP/1.0 455 Method Not Valid in This State\r\nCSeq: {cseq}\r\n\r\n"); break; }
-                    if (videoSetup && (!videoNegotiated || WantsConversion || WantsNativeJpeg))
+                    if (videoSetup && (!videoNegotiated || WantsConversion))
                     {
                         try { NegotiateVideo(false); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
@@ -371,7 +372,7 @@ namespace V380Decoder.src
         // No socket writes, waits on session I/O locks, or synchronous Close().
         public void PushVideo(FrameData f)
         {
-            if (!alive || !playing || !videoSetup || f == null) return;
+            if (!alive || !playing || !videoSetup || !videoRequested || f == null) return;
             if (f.Codec == VideoCodec.Mjpeg)
             {
                 if (!WantsNativeJpeg || f.JpegRtp == null) return;

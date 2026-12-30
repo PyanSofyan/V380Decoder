@@ -99,20 +99,18 @@ public class CameraQualityTests
     [Fact]
     public void RtspDoesNotReusePreviousQualityParameterSets()
     {
-        var server = new RtspServer(0, false, "", "");
-        byte[] first = [0,0,0,1,0x67,0x42,0,0x1e,0,0,0,1,0x68,0x01,0,0,0,1,0x65,0x01];
-        byte[] next = [0,0,0,1,0x67,0x64,0,0x28,0,0,0,1,0x68,0x02,0,0,0,1,0x65,0x02];
-        server.PushVideo(new FrameData { Codec = VideoCodec.H264, RawType = 0, Payload = first });
+        var server = new RtspServer(0, false, "", "") { SdpWaitTimeout = TimeSpan.FromMilliseconds(50) };
+        RtspSdpTests.Prime(server);
         string old = server.Describe(false);
         Assert.Contains("sprop-parameter-sets=", old);
         server.ResetForQualityChange();
         Assert.True(server.QualityVideoPending);
         Assert.Throws<IOException>(() => server.Describe(false));
         Assert.Throws<IOException>(() => server.Describe(true));
-        server.PushVideo(new FrameData { Codec = VideoCodec.H264, RawType = 0, Payload = next });
+        RtspSdpTests.Prime(server, high: true);
         Assert.False(server.QualityVideoPending);
         Assert.NotEqual(old, server.Describe(false));
-        Assert.Contains(Convert.ToBase64String(new byte[] {0x67,0x64,0,0x28}), server.Describe(false));
+        Assert.Contains(Convert.ToBase64String(RtspSdpTests.HighSps), server.Describe(false));
     }
 
     [Theory]
