@@ -1147,6 +1147,69 @@ zabbix_export:
           tags:
             - tag: component
               value: rtsp
+        - uuid: d824f81481e14c338f0a0b4a64a3f4f8
+          name: 'V380: RTCP reporting tracks'
+          type: DEPENDENT
+          key: v380.rtcp_reporting_tracks
+          value_type: UNSIGNED
+          description: 'Active audio/video tracks with a valid receiver report during the last 30 seconds.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtcp_reporting_tracks'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp
+        - uuid: 376277310994473b91714e23ec55a5a6
+          name: 'V380: RTCP maximum reported packet loss'
+          type: DEPENDENT
+          key: v380.rtcp_max_loss_percent
+          value_type: FLOAT
+          units: '%'
+          description: 'Maximum interval loss fraction among active tracks with a recent report. -1 = no report.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtcp_max_loss_percent'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp
+        - uuid: c458bbc249c341abbef8d198c7b1d2bc
+          name: 'V380: RTCP maximum reported jitter'
+          type: DEPENDENT
+          key: v380.rtcp_max_jitter_ms
+          value_type: FLOAT
+          units: 'ms'
+          description: 'Maximum interarrival jitter among active tracks with a recent report, converted using the track RTP clock. -1 = no report.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtcp_max_jitter_ms'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp
+        - uuid: 6a27f60e562f4e72a4f998cac1d6aa8d
+          name: 'V380: RTCP maximum estimated round-trip time'
+          type: DEPENDENT
+          key: v380.rtcp_max_rtt_ms
+          value_type: FLOAT
+          units: 'ms'
+          description: 'Maximum valid RTT inferred from receiver reports referencing a recent sender report. -1 = unavailable.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtcp_max_rtt_ms'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp
       macros:
         - macro: '{$V380.SCHEME}'
           value: 'http'

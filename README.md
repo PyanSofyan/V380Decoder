@@ -125,7 +125,13 @@ forward after a significant arrival gap (over 200 ms) or source reconnect.
 Native AAC access units advance by 1024 samples; AAC converted by FFmpeg
 retains the input access-unit timing. The server sends compound RTCP Sender
 Reports with SDES CNAME for active tracks, over the negotiated TCP control
-channels or UDP RTCP ports, including during media gaps.
+channels or UDP RTCP ports, including during media gaps. Receiver Reports
+on those negotiated channels/ports provide loss, jitter and RTT estimates
+for recent client tracks; silence or malformed feedback does not affect RTP.
+A BYE from the receiver SSRC previously identified by a matching report
+ends only that track until a new SETUP. Metrics are exposed through
+`/api/metrics` and the Zabbix template; missing feedback is not treated as
+zero loss and no adaptive bitrate or retransmission is enabled.
 
 This is receipt-time synchronization, not verified camera capture-time
 synchronization. Camera timestamps are not trusted because their units and

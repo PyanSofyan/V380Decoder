@@ -18,6 +18,10 @@ public class CameraMonitoringTests
         Assert.Equal(0, before.stream_connected);
         Assert.Equal(-1, before.video_frame_age_seconds);
         Assert.Equal(0, before.video_healthy);
+        Assert.Equal(0, before.rtcp_reporting_tracks);
+        Assert.Equal(-1, before.rtcp_max_loss_percent);
+        Assert.Equal(-1, before.rtcp_max_jitter_ms);
+        Assert.Equal(-1, before.rtcp_max_rtt_ms);
 
         metrics.BeginConnection();
         metrics.Authenticated(32);
@@ -115,7 +119,7 @@ public class CameraMonitoringTests
             string body = await authorized.Content.ReadAsStringAsync();
             Assert.DoesNotContain("secret", body);
             using var json = JsonDocument.Parse(body);
-            Assert.Equal(75, json.RootElement.EnumerateObject().Count());
+            Assert.Equal(79, json.RootElement.EnumerateObject().Count());
             Assert.Equal("123", json.RootElement.GetProperty("camera_id").GetString());
             Assert.Equal(0, json.RootElement.GetProperty("stream_connected").GetInt32());
             Assert.Equal(-1, json.RootElement.GetProperty("video_frame_age_seconds").GetInt64());
