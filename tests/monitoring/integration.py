@@ -86,7 +86,7 @@ def main():
         assert int(master[key]) == value, (key, master[key])
     triggers = api("trigger.get", {"templateids": [template_id], "output": ["triggerid"]})
     assert len(triggers) == 6, triggers
-    print("Template imported twice; 77 items and six triggers present.", flush=True)
+    print(f"Template imported twice; {len(expected) + 1} items and six triggers present.", flush=True)
 
     group_id = api("hostgroup.create", {"name": "V380 CI hosts"})["groupids"][0]
     good = host(group_id, template_id, "v380-ci-valid", "zabbix-ci", "fixture-password")
@@ -110,7 +110,7 @@ def main():
         assert json.loads(actual[MASTER]["lastvalue"]) == fixture_values()
         return True
 
-    wait_for("all 77 items to receive valid samples", poll, timeout=240)
+    wait_for(f"all {len(expected) + 1} items to receive valid samples", poll, timeout=240)
 
     def rejected(host_id, message):
         raw = items(host_id).get(MASTER)

@@ -97,6 +97,15 @@ namespace V380Decoder.src
             return (active.Count, playing, compatibility, video, audio, udp);
         }
 
+        internal RtcpFeedbackMetrics GetFeedbackMetrics()
+        {
+            var result = RtcpFeedbackMetrics.Empty;
+            long now = Environment.TickCount64;
+            foreach (var session in sessions.Values)
+                result = result.Merge(session.FeedbackMetrics(now));
+            return result;
+        }
+
         public bool IsSecure => secure;
         public string Username => username;
         public string Password => password;

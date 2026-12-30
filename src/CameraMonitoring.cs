@@ -224,6 +224,7 @@ internal sealed class CameraMonitoring
     {
         // Do not hold the camera lock while collecting independent RTSP state.
         var clients = rtsp?.GetSubscriberMetrics() ?? default;
+        var feedback = rtsp?.GetFeedbackMetrics() ?? RtcpFeedbackMetrics.Empty;
         lock (gate)
         {
             long nowMs = NowMs, nowSecond = nowMs / 1000;
@@ -320,7 +321,11 @@ internal sealed class CameraMonitoring
                 rtsp_h264_compatibility_clients = clients.Compatibility,
                 rtsp_video_subscribers = clients.Video,
                 rtsp_audio_subscribers = clients.Audio,
-                rtsp_udp_clients = clients.Udp
+                rtsp_udp_clients = clients.Udp,
+                rtcp_reporting_tracks = feedback.Tracks,
+                rtcp_max_loss_percent = feedback.LossPercent,
+                rtcp_max_jitter_ms = feedback.JitterMs,
+                rtcp_max_rtt_ms = feedback.RttMs
             };
         }
     }
@@ -415,4 +420,8 @@ public sealed class CameraMetricsSnapshot
     public int rtsp_video_subscribers { get; set; }
     public int rtsp_audio_subscribers { get; set; }
     public int rtsp_udp_clients { get; set; }
+    public int rtcp_reporting_tracks { get; set; }
+    public double rtcp_max_loss_percent { get; set; }
+    public double rtcp_max_jitter_ms { get; set; }
+    public double rtcp_max_rtt_ms { get; set; }
 }

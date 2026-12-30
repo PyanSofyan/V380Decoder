@@ -40,6 +40,7 @@ namespace V380Decoder.src
         private readonly uint videoSsrc = (uint)Random.Shared.NextInt64(0, 1L << 32);
         private readonly uint audioSsrc;
         private readonly RtcpSenderReport videoReport = new(), audioReport = new();
+        private readonly RtcpReceiverFeedback videoFeedback = new(), audioFeedback = new();
         private readonly string rtcpCname = Guid.NewGuid().ToString("N") + "@v380decoder";
         internal int InitialRtcpDelayMs { get; init; } = Random.Shared.Next(2000, 3001);
         internal int RtcpIntervalMs { get; init; } = 5000;
@@ -49,9 +50,18 @@ namespace V380Decoder.src
         internal (bool Playing, bool Compatibility, bool Video, bool Audio, bool Udp) SubscriberMetrics()
         {
             bool active = alive && playing && !mediaQueue.Stopped;
-            bool video = active && videoSetup, audio = active && audioSetup;
+            bool video = active && videoSetup && !videoFeedback.Ended, audio = active && audioSetup && !audioFeedback.Ended;
             return (active, active && route == RtspVideoRoute.H264, video, audio,
                 (video && videoUdp != null) || (audio && audioUdp != null));
+        }
+
+        internal RtcpFeedbackMetrics FeedbackMetrics(long now)
+        {
+            var result = RtcpFeedbackMetrics.Empty;
+            if (!alive || !playing) return result;
+            if (videoSetup) result = result.Add(videoFeedback.Recent(now), RtspMediaClock.VideoRate);
+            if (audioSetup) result = result.Add(audioFeedback.Recent(now), RtspMediaClock.AudioRate);
+            return result;
         }
 
         public RtspSession(int id, TcpClient tcp, RtspServer server, bool secure = false)
@@ -117,6 +127,17 @@ namespace V380Decoder.src
                             if (pending.Count < 4) break;
                             int size = 4 + (pending[2] << 8) + pending[3];
                             if (pending.Count < size) break;
+                            byte channel = pending[1];
+                            lock (mediaState)
+                            {
+                                if (alive && authenticated)
+                                {
+                                    if (videoSetup && videoUdp == null && channel == videoCh + 1)
+                                        videoFeedback.Receive(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(pending).Slice(4, size - 4), videoSsrc, Environment.TickCount64);
+                                    else if (audioSetup && audioUdp == null && channel == audioCh + 1)
+                                        audioFeedback.Receive(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(pending).Slice(4, size - 4), audioSsrc, Environment.TickCount64);
+                                }
+                            }
                             pending.RemoveRange(0, size);
                             continue;
                         }
@@ -168,8 +189,27 @@ namespace V380Decoder.src
                 RtcpDestination = new IPEndPoint(remote, rtcpPort);
                 Rtp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
                 Rtp.Client.SendTimeout = SendTimeoutMs;
-                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); Rtcp.Client.SendTimeout = SendTimeoutMs; }
+                try { Rtcp = new UdpClient(new IPEndPoint(remote.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0)); Rtcp.Client.SendTimeout = SendTimeoutMs; Rtcp.Client.Blocking = false; }
                 catch { Rtp.Dispose(); throw; }
+            }
+            public void PollFeedback(RtcpReceiverFeedback feedback, uint ssrc)
+            {
+                // Bounded work per iteration. Only accept the negotiated peer,
+                // never block the sender because a datagram is absent.
+                for (int i = 0; i < 8; i++)
+                {
+                    try
+                    {
+                        if (!Rtcp.Client.Poll(0, SelectMode.SelectRead)) break;
+                        IPEndPoint source = new(RtcpDestination.AddressFamily == AddressFamily.InterNetworkV6
+                            ? IPAddress.IPv6Any : IPAddress.Any, 0);
+                        byte[] packet = Rtcp.Receive(ref source);
+                        if (RtcpDestination.Equals(source))
+                            feedback.Receive(packet, ssrc, Environment.TickCount64);
+                    }
+                    catch (SocketException) { break; }
+                    catch (ObjectDisposedException) { break; }
+                }
             }
             public void Dispose() { Rtp.Dispose(); Rtcp.Dispose(); }
         }
@@ -257,8 +297,8 @@ namespace V380Decoder.src
                                 (isAudio ? videoSetup && videoUdp == null && Math.Abs(ch - videoCh) <= 1 :
                                     audioSetup && audioUdp == null && Math.Abs(ch - audioCh) <= 1))
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
-                            if (isAudio) { audioUdp?.Dispose(); audioUdp = null; audioCh = ch; audioSetup = true; }
-                            else { videoUdp?.Dispose(); videoUdp = null; videoCh = ch; videoSetup = true; }
+                            if (isAudio) { audioUdp?.Dispose(); audioUdp = null; audioCh = ch; audioFeedback.Reset(); audioSetup = true; }
+                            else { videoUdp?.Dispose(); videoUdp = null; videoCh = ch; videoFeedback.Reset(); videoSetup = true; }
                             routePinned = true;
                             Reply(cseq, $"Transport: RTP/AVP/TCP;unicast;interleaved={ch}-{ch + 1}", "Session: 1");
                         }
@@ -270,8 +310,8 @@ namespace V380Decoder.src
                                 !int.TryParse(match.Groups[2].Value, out int rtcpPort) || rtcpPort is < 1 or > 65535 || port == rtcpPort)
                             { Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"); break; }
                             var udp = new UdpTransport(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, port, rtcpPort);
-                            if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioSetup = true; }
-                            else { videoUdp?.Dispose(); videoUdp = udp; videoSetup = true; }
+                            if (isAudio) { audioUdp?.Dispose(); audioUdp = udp; audioFeedback.Reset(); audioSetup = true; }
+                            else { videoUdp?.Dispose(); videoUdp = udp; videoFeedback.Reset(); videoSetup = true; }
                             routePinned = true;
                             Reply(cseq, $"Transport: RTP/AVP;unicast;client_port={port}-{rtcpPort};server_port={udp.RtpPort}-{udp.RtcpPort}", "Session: 1");
                         }
@@ -384,7 +424,7 @@ namespace V380Decoder.src
 
         internal void PushVideo(FrameData f, uint timestamp)
         {
-            if (!alive || !playing || !videoSetup || !videoRequested || f == null) return;
+            if (!alive || !playing || !videoSetup || !videoRequested || f == null || videoFeedback.Ended) return;
             if (f.Codec == VideoCodec.Mjpeg)
             {
                 if (!WantsNativeJpeg || f.JpegRtp == null) return;
@@ -414,7 +454,7 @@ namespace V380Decoder.src
 
         internal void PushAudio(FrameData f, uint timestamp)
         {
-            if (!alive || !playing || !audioSetup || f?.Payload == null) return;
+            if (!alive || !playing || !audioSetup || f?.Payload == null || audioFeedback.Ended) return;
             if (server.AudioCodec == RtspAudioCodec.Aac)
             {
                 if (!f.AacAccessUnit || f.Payload.Length is < 1 or > RtpAac.MaxAccessUnitBytes) return;
@@ -426,19 +466,20 @@ namespace V380Decoder.src
         private void SendReports()
         {
             var reference = server.MediaClock.GetReference(server.MediaClock.Now);
-            if (videoSetup && videoReport.HasSent)
-                SendControl(videoCh, videoUdp, videoReport.Build(videoSsrc, reference.Ntp, reference.Video, rtcpCname));
-            if (audioSetup && audioReport.HasSent)
-                SendControl(audioCh, audioUdp, audioReport.Build(audioSsrc, reference.Ntp, reference.Audio, rtcpCname));
+            if (videoSetup && !videoFeedback.Ended && videoReport.HasSent &&
+                SendControl(videoCh, videoUdp, videoReport.Build(videoSsrc, reference.Ntp, reference.Video, rtcpCname)))
+                videoFeedback.SenderReportSent(reference.Ntp, Environment.TickCount64);
+            if (audioSetup && !audioFeedback.Ended && audioReport.HasSent &&
+                SendControl(audioCh, audioUdp, audioReport.Build(audioSsrc, reference.Ntp, reference.Audio, rtcpCname)))
+                audioFeedback.SenderReportSent(reference.Ntp, Environment.TickCount64);
         }
 
-        private void SendControl(byte rtpChannel, UdpTransport udp, byte[] packet)
+        private bool SendControl(byte rtpChannel, UdpTransport udp, byte[] packet)
         {
             if (udp != null)
             {
-                try { udp.Rtcp.Send(packet.AsSpan(), udp.RtcpDestination); }
-                catch (SocketException) { /* A missing UDP RTCP receiver must not interrupt RTP. */ }
-                return;
+                try { udp.Rtcp.Send(packet.AsSpan(), udp.RtcpDestination); return true; }
+                catch (SocketException) { return false; /* Missing feedback must not interrupt RTP. */ }
             }
             byte[] frame = new byte[4 + packet.Length];
             frame[0] = 0x24;
@@ -447,6 +488,7 @@ namespace V380Decoder.src
             frame[3] = (byte)packet.Length;
             packet.CopyTo(frame, 4);
             lock (ns) ns.Write(frame, 0, frame.Length);
+            return true;
         }
 
         private void MediaLoop()
@@ -466,15 +508,17 @@ namespace V380Decoder.src
             {
                 while (!mediaQueue.Stopped)
                 {
-                    int wait = (int)Math.Clamp(nextReport - Environment.TickCount64, 1, int.MaxValue);
+                    int wait = (int)Math.Clamp(nextReport - Environment.TickCount64, 1, videoUdp != null || audioUdp != null ? 250 : int.MaxValue);
                     bool haveMedia = mediaQueue.TryTake(out var item, wait);
                     lock (mediaState)
                     {
                         if (!alive || mediaQueue.Stopped) break;
+                        videoUdp?.PollFeedback(videoFeedback, videoSsrc);
+                        audioUdp?.PollFeedback(audioFeedback, audioSsrc);
                         if (haveMedia)
                         {
-                            if (item.Video) WriteVideo(item.Frame, item.Timestamp);
-                            else WriteAudio(item.Frame, item.Timestamp);
+                            if (item.Video && !videoFeedback.Ended) WriteVideo(item.Frame, item.Timestamp);
+                            else if (!item.Video && !audioFeedback.Ended) WriteAudio(item.Frame, item.Timestamp);
                         }
                         if (Environment.TickCount64 >= nextReport)
                         {

@@ -29,5 +29,7 @@ def fixture_values():
                   stream_connected=1, video_healthy=1, audio_healthy=0,
                   audio_codec="IMA_ADPCM_to_PCMU", video_codec="H264",
                   audio_frame_age_seconds=-1, video_decrypt_score=-7,
+                  rtcp_reporting_tracks=2, rtcp_max_loss_percent=3.125,
+                  rtcp_max_jitter_ms=12.5, rtcp_max_rtt_ms=-1,
                   reconnect_attempts_total=10, connection_state="streaming")
     return values
