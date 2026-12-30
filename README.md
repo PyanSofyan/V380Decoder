@@ -10,7 +10,7 @@ This is a port of [prsyahmi/v380](https://github.com/prsyahmi/v380) with signifi
 - ✅ Snapshot API
 - ✅ Cloud relay streaming support
 - ✅ H.265/HEVC streams (`0x28` keyframes and `0x29` inter frames)
-- Experimental native MJPEG input (`0x09`): complete plaintext JPEG frames, direct snapshots/web preview, native RTP/JPEG when representable and on-demand H.264 RTSP (see #27; physical camera confirmation pending)
+- Experimental native MJPEG input (`0x09`): validated JPEG frames (including protocol encryption and trailing fragment padding), direct snapshots/web preview, native RTP/JPEG when representable and on-demand H.264 RTSP (see #27; physical camera confirmation pending)
 - ✅ Automatic media decryption layout detection for protocol versions 20/21
 
 ## Media streaming compatibility
@@ -502,8 +502,12 @@ while viewers are connected.
 
 Type `0x09` accepts structurally valid, self-contained 8-bit JPEG images
 (baseline, extended sequential or progressive) immediately after the 16-byte
-camera frame header, irrespective of the Annex-B decryption mode. Frames
-are limited to 16 MiB and 16 megapixels. Unknown encryption, padding, missing
+camera frame header. Plaintext is accepted first; when login indicates
+encryption, the payload may use the protocol's AES video transform (full
+blocks for v21, selective 64-of-80 otherwise), independently of Annex-B
+codec detection. A bounded trailing fragment pad after the structurally
+validated EOI is removed before output (including nonzero padding).
+Frames are limited to 16 MiB and 16 megapixels. Unknown encryption, missing
 tables and unsupported JPEG variants are rejected rather than guessed.
 `--output video` emits concatenated JPEG images (use `ffplay -f mjpeg -i pipe:0`);
 the snapshot and web MJPEG endpoints pass through the source JPEG without
