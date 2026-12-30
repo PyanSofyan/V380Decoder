@@ -129,7 +129,7 @@ internal sealed class AacPcmDecoder
     {
         if ((pcm.Length & 1) != 0) throw new ArgumentException("Incomplete PCM sample.");
         if (format == AudioOutputFormat.Pcm) return pcm;
-        if (format == AudioOutputFormat.Native) throw new ArgumentException("Native AAC is ADTS, not PCM.");
+        if (format is AudioOutputFormat.Native or AudioOutputFormat.Aac) throw new ArgumentException("Native AAC is ADTS, not PCM.");
         var result = new byte[format == AudioOutputFormat.L16 ? pcm.Length : pcm.Length / 2];
         for (int i = 0; i < pcm.Length / 2; i++)
         {

@@ -215,6 +215,20 @@ namespace V380Decoder.src
         public void PushAudio(FrameData f)
         {
             lock (sdpLock) if (waitingForQualityVideo) return;
+            if (AudioCodec == RtspAudioCodec.Aac)
+            {
+                // Validate the entire batch before publishing any AU; each AU
+                // is queued independently, with 1024 samples of clock advance.
+                // Only structurally validated ADTS from camera type 0x18 may
+                // reach the AAC track. Never label PCM/G.711 as MPEG4-GENERIC.
+                if (f?.RawType != 0x18 || !RtpAac.TrySplitAdts(f.Payload, out var units)) return;
+                foreach (byte[] unit in units)
+                {
+                    var frame = new FrameData { RawType = 0x18, Payload = unit, AacAccessUnit = true };
+                    foreach (var s in sessions.Values) s.PushAudio(frame);
+                }
+                return;
+            }
             foreach (var s in sessions.Values) s.PushAudio(f);
         }
 
@@ -443,6 +457,7 @@ namespace V380Decoder.src
                 "a=control:trackID=0\r\n" +
                 $"m=audio 0 RTP/AVP {RtspAudio.PayloadType(AudioCodec)}\r\n" +
                 $"a=rtpmap:{RtspAudio.PayloadType(AudioCodec)} {RtspAudio.EncodingName(AudioCodec)}/8000/1\r\n" +
+                RtspAudio.SdpFormatParameters(AudioCodec) +
                 "a=control:trackID=1\r\n";
         }
 

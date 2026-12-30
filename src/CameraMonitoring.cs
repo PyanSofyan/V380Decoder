@@ -185,6 +185,7 @@ internal sealed class CameraMonitoring
         return (rawType, format) switch
         {
             (0x18, AudioOutputFormat.Native) => "AAC_ADTS",
+            (0x18, AudioOutputFormat.Aac) => "AAC",
             (0x18, AudioOutputFormat.Pcma) => "AAC_to_PCMA",
             (0x18, AudioOutputFormat.Pcmu) => "AAC_to_PCMU",
             (0x18, AudioOutputFormat.Pcm) => "AAC_to_PCM",

@@ -395,6 +395,13 @@ namespace V380Decoder.src
         public void PushAudio(FrameData f)
         {
             if (!alive || !playing || !audioSetup || f?.Payload == null) return;
+            if (server.AudioCodec == RtspAudioCodec.Aac)
+            {
+                if (!f.AacAccessUnit || f.Payload.Length is < 1 or > RtpAac.MaxAccessUnitBytes) return;
+                mediaQueue.TryEnqueue(f, video: false, duration: RtpAac.SamplesPerAccessUnit);
+                return;
+            }
+            if (f.AacAccessUnit) return;
             int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
             if (f.Payload.Length % bytesPerSample != 0) return;
             mediaQueue.TryEnqueue(f, video: false, duration: (uint)(f.Payload.Length / bytesPerSample));
@@ -553,6 +560,14 @@ namespace V380Decoder.src
         // ── RTP audio push (negotiated 8 kHz mono samples) ──────
         private void WriteAudio(FrameData f, uint timestamp)
         {
+            if (server.AudioCodec == RtspAudioCodec.Aac)
+            {
+                foreach (var packet in RtpAac.Packetize(f.Payload))
+                    SendRtp(audioCh, RtspAudio.PayloadType(server.AudioCodec), audioSeq++, timestamp, audioSsrc,
+                        packet.Payload, 0, packet.Payload.Length, packet.Marker);
+                return;
+            }
+
             // 160 samples per chunk at 8 kHz = 20 ms of audio per RTP packet.
             int bytesPerSample = RtspAudio.BytesPerSample(server.AudioCodec);
             int CHUNK = 160 * bytesPerSample;

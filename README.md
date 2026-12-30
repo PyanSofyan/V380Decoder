@@ -81,7 +81,7 @@ Audio frames are limited to 256 KiB of media plus the transport header.
 Video-only output skips audio processing. RTSP sends audio only when its
 track has been set up by the client.
 
-Select the encoding once with `--audio-format pcma|pcmu|pcm|native`.
+Select the encoding once with `--audio-format pcma|pcmu|pcm|aac|native`.
 The active output mode determines its representation; all normalized formats
 are 8 kHz mono.
 
@@ -90,6 +90,7 @@ are 8 kHz mono.
 | `pcma` (default) | G.711 A-law | PCMA, PT 8, 64 kbit/s |
 | `pcmu` | G.711 μ-law | PCMU, PT 0, 64 kbit/s |
 | `pcm` | Signed 16-bit little-endian PCM | L16 (signed 16-bit big-endian), PT 98, 128 kbit/s |
+| `aac` | Validated AAC-LC ADTS only | MPEG4-GENERIC, PT 99 (RFC 3640 AAC-hbr) |
 | `native` | Decrypted PCMA for 0x1A, validated raw 256-byte IMA blocks for 0x16, or ADTS AAC-LC for 0x18 | Not supported |
 
 For example, pipe PCM to `ffplay -f s16le -ar 8000 -ac 1 -i pipe:0`.
@@ -99,6 +100,20 @@ If the camera changes codec, native output refuses to mix codecs in
 the same stdout stream. The default PCMA normalizes supported codecs; callers
 that previously consumed raw 0x16 data can explicitly select native.
 ONVIF Media1 announces PCMA and PCMU as G711; SDP distinguishes them.
+Opt in to `--audio-format aac` for cameras providing the validated 8 kHz mono
+AAC-LC ADTS (`0x18`) layout. Native AAC RTSP strips ADTS headers (including any
+single-block CRC field), carries complete or fragmented raw access units using
+RFC 3640 AAC-hbr, and advances the RTP clock by 1024 samples per access unit.
+No FFmpeg process is needed for audio in this mode. Explicit `aac` also emits
+ADTS on stdout, whereas `native` accepts whichever supported source codec is
+first confirmed. Non-AAC input in explicit AAC mode is muted with a rate-limited
+diagnostic; video continues and the advertised codec never silently changes.
+Use the default PCMA for mixed camera types and older video recorders.
+ONVIF Media1 reports AAC, Media2 reports MPEG4-GENERIC; the reported bitrate is
+an estimate from validated compressed access units, 0 until known (not an
+encoder setting). Native AAC is experimental and needs physical camera/client
+validation.
+
 PCM/L16 is supported for standalone RTSP, not ONVIF; enabling ONVIF
 with PCM RTSP is rejected. Legacy PCMA audio passes through in PCMA mode
 and is converted for PCMU or PCM. Native IMA WAV blocks are not RTP DVI4 packets.
@@ -139,7 +154,7 @@ The following additional software/firmware combinations were tested by [Aspirant
 ## Requirements
 
 - .NET 10 SDK (for building from source)
-- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; required for AAC conversion; optional for native H.264/H.265 RTSP and G.711/IMA audio)
+- FFmpeg (included in release archives and Docker; required for H.264/H.265 snapshots, MJPEG and HEVC-to-H.264 compatibility; required for AAC conversion to PCM/G.711; optional for native H.264/H.265 RTSP and G.711/IMA/native AAC audio)
 
 ## Command Line Arguments
 
@@ -154,7 +169,7 @@ The following additional software/firmware combinations were tested by [Aspirant
 | `--relay-refresh-minutes` | `5` | No | Cloud relay rediscovery interval/cooldown; `0` disables |
 | `--output` | `rtsp` | No | Output mode: `video`, `audio`, or `rtsp` |
 | `--quality` | `hd` | No | Requested camera quality: `sd` (0) or `hd` (1) |
-| `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, or `native` (stdout only); PCM RTSP requires ONVIF disabled |
+| `--audio-format` | `pcma` | No | Audio encoding: `pcma`, `pcmu`, `pcm`, `aac` (native AAC), or `native` (stdout only); PCM RTSP requires ONVIF disabled |
 | `--onvif-url` | - | No | Externally reachable ONVIF HTTP base URL |
 | `--rtsp-url` | - | No | Externally reachable RTSP stream URI |
 | `--enable-onvif` | `false` | No | Enable ONVIF server (requires `output=rtsp`) |
@@ -279,7 +294,7 @@ H.264 cameras are exposed through Media1 and Media2 without transcoding.
 For H.265 cameras, Media2 (`/onvif/media2_service`) and RTSP `/live` preserve
 the native HEVC stream. Media1 clients (including older NVRs and ONVIF tools)
 instead receive `Profile_H264` and RTSP `/live/h264`: a real Baseline H.264
-stream encoded by FFmpeg, with the selected PCMA or PCMU audio format. Its resolution fits within
+stream encoded by FFmpeg, with the selected audio format. Its resolution fits within
 1920x1080 while preserving aspect ratio and even dimensions; the original
 HEVC resolution is unchanged. Media2 accepts both `RtspUnicast` (UDP) and
 `RTSP` (TCP) stream requests.
@@ -754,7 +769,7 @@ The resolver checks an explicit `--ffmpeg-path` / `V380_FFMPEG_PATH` first,
 then the application directory, then absolute directories in PATH. An invalid
 explicit override fails startup rather than silently selecting another binary.
 
-Without FFmpeg, native H.264/H.265 RTSP and G.711/IMA audio remain available; AAC is available only as native ADTS stdout. Snapshot
+Without FFmpeg, native H.264/H.265 RTSP and G.711/IMA audio remain available; AAC is available as native ADTS stdout or RFC 3640 RTSP. Snapshot
 and MJPEG routes for H.264/H.265 sources return HTTP 503 rather than silently waiting, and ONVIF
 reports that snapshots are unavailable. Native HEVC clients use Media2; Media1
 HEVC-to-H.264 and MJPEG-to-H.264 compatibility require FFmpeg with libx264 and the respective decoder.
