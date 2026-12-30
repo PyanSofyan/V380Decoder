@@ -12,12 +12,21 @@ internal enum CameraClockReason
     SourceReset, StreamDisconnect, QualityChange, VideoFormatChange, CompatibilityEncoder
 }
 
+// Additional context for audio timing failures, in relative time only.
+internal readonly record struct CameraClockAudioDiagnostic(uint Samples, long DurationTicks,
+    long SourceDeltaTicks, long ReceiptDeltaTicks, long LeadBeforeTicks,
+    long? WindowBalanceTicks = null, long? SustainedBeforeTicks = null);
+
 internal readonly record struct CameraClockDiagnostic(CameraClockReason Reason, bool? Video = null,
-    double? ObservedMs = null, double? LimitMs = null)
+    double? ObservedMs = null, double? LimitMs = null, CameraClockAudioDiagnostic? Audio = null)
 {
-    internal static CameraClockDiagnostic Relative(CameraClockReason reason, bool video, long ticks, long limit) =>
+    internal static CameraClockDiagnostic Relative(CameraClockReason reason, bool video, long ticks, long limit,
+        CameraClockAudioDiagnostic? audio = null) =>
         new(reason, video, (double)ticks / TimeSpan.TicksPerMillisecond,
-            (double)limit / TimeSpan.TicksPerMillisecond);
+            (double)limit / TimeSpan.TicksPerMillisecond, audio);
+
+    private static string FormatMs(long ticks) =>
+        ((double)ticks / TimeSpan.TicksPerMillisecond).ToString("0.###", CultureInfo.InvariantCulture);
 
     internal string Describe()
     {
@@ -28,6 +37,17 @@ internal readonly record struct CameraClockDiagnostic(CameraClockReason Reason, 
             text += " observed_ms=" + ObservedMs.Value.ToString("0.###", CultureInfo.InvariantCulture);
         if (LimitMs.HasValue)
             text += " limit_ms=" + LimitMs.Value.ToString("0.###", CultureInfo.InvariantCulture);
+        if (Audio is { } audio)
+        {
+            text += " audio_samples=" + audio.Samples.ToString(CultureInfo.InvariantCulture)
+                + " audio_duration_ms=" + FormatMs(audio.DurationTicks)
+                + " source_delta_ms=" + FormatMs(audio.SourceDeltaTicks)
+                + " receipt_delta_ms=" + FormatMs(audio.ReceiptDeltaTicks)
+                + " audio_lead_before_ms=" + FormatMs(audio.LeadBeforeTicks);
+            if (audio.WindowBalanceTicks is { } window && audio.SustainedBeforeTicks is { } sustained)
+                text += " cadence_scope=drift window_balance_ms=" + FormatMs(window)
+                    + " drift_before_ms=" + FormatMs(sustained);
+        }
         return text;
     }
 }
@@ -64,7 +84,8 @@ internal sealed class RtspCameraClockDiagnostics
         activations++;
     }
 
-    internal void Rejected(CameraClockDiagnostic diagnostic, long now, bool wasActive)
+    // Returns whether the caller should emit the matching audio history.
+    internal bool Rejected(CameraClockDiagnostic diagnostic, long now, bool wasActive)
     {
         reasons[(int)diagnostic.Reason]++;
         lastRejection = diagnostic;
@@ -73,18 +94,19 @@ internal sealed class RtspCameraClockDiagnostics
             validationLosses++;
             lossReasons[(int)diagnostic.Reason]++;
             Fallback(diagnostic, now);
+            return true;
         }
-        else
+
+        trialRejections++;
+        // A misbehaving stream can reject every frame. Keep exact counts,
+        // but bound console output while trying to establish confidence.
+        if (!lastTrialLog.HasValue || now - lastTrialLog.Value >= TrialLogInterval)
         {
-            trialRejections++;
-            // A misbehaving stream can reject every frame. Keep exact counts,
-            // but bound console output while trying to establish confidence.
-            if (!lastTrialLog.HasValue || now - lastTrialLog.Value >= TrialLogInterval)
-            {
-                lastTrialLog = now;
-                Console.Error.WriteLine("[RTSP] timing=receipt (camera clock trial rejected) " + diagnostic.Describe());
-            }
+            lastTrialLog = now;
+            Console.Error.WriteLine("[RTSP] timing=receipt (camera clock trial rejected) " + diagnostic.Describe());
+            return true;
         }
+        return false;
     }
 
     internal void ExplicitReset(CameraClockReason reason, long now)

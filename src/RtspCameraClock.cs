@@ -10,17 +10,19 @@ internal sealed class RtspCameraClock
     private const long MinObservation = 2000 * Ms;
     private const long MaxObservation = 6000 * Ms;
     private const long MaxTrackGap = 1000 * Ms;
-    private const long MaxRateError = 200 * Ms;
+    private const long MaxRateError = 200 * Ms; // initial source/receipt clock validation
+    private const long MaxAudioCadenceError = 200 * Ms; // decoded audio vs. source clock
     private const long MaxInitialSkew = 150 * Ms;
     private const long MaxBehind = 500 * Ms;
     private const long MaxAhead = 100 * Ms;
     // Bound subtraction and multiplication even for arbitrary wire values.
-    private const ulong MaxRelativeMs = 365UL * 24 * 3600 * 1000;
+    internal const ulong MaxRelativeMs = 365UL * 24 * 3600 * 1000;
 
     private struct Track
     {
         internal int Count;
-        internal long FirstSource, FirstReceipt, LastSource, LastReceipt, AudioLead;
+        internal long FirstSource, FirstReceipt, LastSource, LastReceipt;
+        internal bool RepeatedTimestamp;
         internal long Offset => LastReceipt - LastSource;
         internal bool Confirmed => Count >= 10 &&
             LastSource - FirstSource >= MinObservation &&
@@ -29,6 +31,8 @@ internal sealed class RtspCameraClock
     }
 
     private Track video, audio;
+    private readonly RtspAudioClockHistory audioHistory = new();
+    private readonly RtspAudioCadenceWindow audioCadence = new(MaxAudioCadenceError);
     private ulong origin;
     private long offset;
     internal bool Active { get; private set; }
@@ -36,21 +40,49 @@ internal sealed class RtspCameraClock
 
     internal void Reset()
     {
+        ResetValidation();
+        audioHistory.Clear();
+    }
+
+    // An automatic rejection starts a new validation trial, but the history
+    // remains continuous until the media source itself is explicitly reset.
+    private void ResetValidation()
+    {
         video = audio = default;
+        audioCadence.Clear();
         origin = 0;
         offset = 0;
         Active = false;
         LastRejection = default;
     }
 
+    private static long AudioDurationTicks(uint samples) =>
+        (long)samples * TimeSpan.TicksPerSecond / RtspMediaClock.AudioRate;
+
     internal long Map(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples = 0)
     {
+        if (isVideo || audioSamples == 0)
+            return MapCore(isVideo, sourceMs, receipt, audioSamples, out _);
+
+        long leadBefore = audioCadence.BalanceTicks;
+        bool wasActive = Active;
+        long mapped = MapCore(false, sourceMs, receipt, audioSamples, out long? leadAfter);
+        audioHistory.Add(sourceMs, receipt, audioSamples, AudioDurationTicks(audioSamples),
+            leadBefore, leadAfter, wasActive, LastRejection.Reason);
+        return mapped;
+    }
+
+    internal string DescribeAudioHistory() => audioHistory.Count == 0 ? null : audioHistory.Describe();
+
+    private long MapCore(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples, out long? leadAfter)
+    {
+        leadAfter = null;
         // Missing/unsupported timestamps invalidate both tracks. Never use
         // a clock that is confirmed by only one track for A/V synchronization.
         LastRejection = default;
         if (sourceMs is null or 0)
         {
-            Reset();
+            ResetValidation();
             LastRejection = new(sourceMs.HasValue ? CameraClockReason.ZeroTimestamp :
                 CameraClockReason.MissingTimestamp, isVideo);
             return receipt;
@@ -70,9 +102,22 @@ internal sealed class RtspCameraClock
         if (current.Count != 0)
         {
             long delta = source - current.LastSource;
-            if (delta <= 0)
+            // Batched audio can carry one repeated timestamp. Keep video
+            // strictly increasing, reject backward audio values, and reject
+            // a second consecutive zero delta (stalled audio source clock).
+            if (delta < 0 || (delta == 0 &&
+                (isVideo || audioSamples == 0 || current.RepeatedTimestamp)))
+            {
+                // Capture audio context before restarting, without updating
+                // cadence for the rejected source timestamp.
+                CameraClockAudioDiagnostic? audioDiagnostic = !isVideo && audioSamples != 0
+                    ? new CameraClockAudioDiagnostic(audioSamples, AudioDurationTicks(audioSamples),
+                        delta, receipt - current.LastReceipt, audioCadence.BalanceTicks)
+                    : null;
                 return Restart(isVideo, raw, receipt,
-                    CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0));
+                    CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0,
+                        audioDiagnostic));
+            }
             if (delta > MaxTrackGap)
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.SourceGap, isVideo, delta, MaxTrackGap));
@@ -83,6 +128,7 @@ internal sealed class RtspCameraClock
             if (arrival > MaxTrackGap)
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.ReceiptGap, isVideo, arrival, MaxTrackGap));
+            current.RepeatedTimestamp = delta == 0;
         }
         if (other.Count != 0)
         {
@@ -96,16 +142,37 @@ internal sealed class RtspCameraClock
                     CameraClockDiagnostic.Relative(CameraClockReason.CrossTrackSkew, isVideo, skew, MaxBehind));
         }
 
-        // The IMA block length is already validated by the decoder.
-        // Reject a clock whose elapsed time cannot account for the decoded
-        // samples. Gaps are allowed; do not bank arbitrary gap credit.
+        // Compare durations over a bounded rolling window instead of
+        // discarding the time surplus from a long interval before a burst.
+        // Real missing-audio gaps remain allowed; window surplus expires
+        // after 32 intervals. A separate bounded signed balance detects
+        // sustained drift below the rolling-window threshold.
         if (!isVideo && current.Count != 0 && audioSamples != 0)
         {
-            long duration = (long)audioSamples * TimeSpan.TicksPerSecond / RtspMediaClock.AudioRate;
-            current.AudioLead = Math.Max(0, current.AudioLead + duration - (source - current.LastSource));
-            if (current.AudioLead > MaxRateError)
+            long duration = AudioDurationTicks(audioSamples);
+            long sourceDelta = source - current.LastSource;
+            long leadBefore = audioCadence.BalanceTicks;
+            long sustainedBefore = audioCadence.SustainedBalanceTicks;
+            long balance = audioCadence.Add(duration, sourceDelta);
+            leadAfter = balance;
+
+            // Do not reject an incomplete startup window in the middle of
+            // a burst. Enforce the bound once the window is full, before
+            // initial confirmation is possible, and throughout active mode.
+            bool ready = audioCadence.IsFull || Active ||
+                (source - current.FirstSource >= MinObservation &&
+                    receipt - current.FirstReceipt >= MinObservation);
+            if (ready && (balance > MaxAudioCadenceError ||
+                audioCadence.SustainedBalanceTicks > MaxAudioCadenceError))
+            {
+                bool sustainedOnly = balance <= MaxAudioCadenceError;
+                long observed = sustainedOnly ? audioCadence.SustainedBalanceTicks : balance;
                 return Restart(isVideo, raw, receipt,
-                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead, MaxRateError));
+                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, observed,
+                        MaxAudioCadenceError, new CameraClockAudioDiagnostic(audioSamples, duration,
+                            sourceDelta, receipt - current.LastReceipt, leadBefore,
+                            sustainedOnly ? balance : null, sustainedOnly ? sustainedBefore : null)));
+            }
         }
 
         if (current.Count == 0)
@@ -155,7 +222,7 @@ internal sealed class RtspCameraClock
 
     private long Restart(bool isVideo, ulong raw, long receipt, CameraClockDiagnostic diagnostic)
     {
-        Reset();
+        ResetValidation();
         LastRejection = diagnostic;
         origin = raw;
         ref Track current = ref (isVideo ? ref video : ref audio);

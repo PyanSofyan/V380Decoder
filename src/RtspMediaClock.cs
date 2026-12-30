@@ -83,7 +83,7 @@ internal sealed class RtspMediaClock
         if (rejection.Reason != CameraClockReason.None || changed)
         {
             long now = ElapsedTicks(Now);
-            if (rejection.Reason != CameraClockReason.None)
+            bool logHistory = rejection.Reason != CameraClockReason.None &&
                 cameraClockDiagnostics.Rejected(rejection, now, wasActive);
             if (changed)
             {
@@ -96,6 +96,9 @@ internal sealed class RtspMediaClock
                 else
                     Console.Error.WriteLine("[RTSP] timing=receipt (camera clock validation lost) " + rejection.Describe());
             }
+            if (logHistory && cameraClock.DescribeAudioHistory() is { } history)
+                Console.Error.WriteLine("[RTSP] timing=audio-clock-history reason=" + rejection.Reason +
+                    (rejection.Video == true ? " track=video " : " track=audio ") + history);
         }
         return mapped;
     }
