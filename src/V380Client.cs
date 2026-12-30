@@ -464,7 +464,7 @@ namespace V380Decoder.src
                 WriteUInt32LE(cmd301, 8, 0); //unknown1 
                 WriteUInt16LE(cmd301, 12, 20); //unknown2 
                 WriteUInt32LE(cmd301, 14, authTicket); //auth ticket
-                WriteUInt32LE(cmd301, 22, 4097); //audio 4096=off, 4097=on
+                WriteUInt32LE(cmd301, 22, CameraStreamProtocol.MediaSelector(mode)); // LAN audio selector
             }
             else
             {
@@ -566,14 +566,15 @@ namespace V380Decoder.src
                 if (!streamLoginAccepted || streamStream == null) return false;
                 if (streamReady) return true;
                 flowControl = null;
-                bool extended = CameraStreamProtocol.RequiresFlowControl(deviceVersion, communicationVersion);
-                if (!CameraStreamProtocol.Start(payload => SendData(streamStream, payload), extended))
+                bool acknowledgeFragments = CameraStreamProtocol.RequiresFlowControl(source, deviceVersion, communicationVersion);
+                if (!CameraStreamProtocol.Start(payload => SendData(streamStream, payload), mode))
                 {
                     needReconnect = true;
                     CloseStream();
                     return false;
                 }
-                flowControl = extended ? new StreamFlowControl() : null;
+                flowControl = acknowledgeFragments ? new StreamFlowControl() : null;
+                LogUtils.debug($"[STREAM] mediaStart=0x{CameraStreamProtocol.MediaSelector(mode):X4} flowControl={acknowledgeFragments}");
                 streamReady = true;
                 needReconnect = false;
                 return true;

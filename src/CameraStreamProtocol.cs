@@ -13,10 +13,13 @@ namespace V380Decoder.src
         internal const int StreamReplyIdleMilliseconds = 300;
         internal const int MediaReadTimeoutMilliseconds = 15000;
 
-        // Only this combination was verified against a real camera in #24.
-        // Leave the wire protocol on all other versions unchanged.
-        internal static bool RequiresFlowControl(ushort deviceVersion, ushort communicationVersion) =>
-            deviceVersion == 31 && communicationVersion == 20;
+        // V380 Pro captures contain flow ACKs on every observed cloud connection,
+        // regardless of the LAN firmware combination. Keep the #24 compatibility
+        // behavior on LAN (other LAN captures do not use periodic ACKs).
+        internal static bool RequiresFlowControl(SourceStream source, ushort deviceVersion, ushort communicationVersion) =>
+            source == SourceStream.Cloud || (deviceVersion == 31 && communicationVersion == 20);
+
+        internal static uint MediaSelector(OutputMode mode) => mode == OutputMode.Video ? 0x1000u : 0x1001u;
 
         internal static void ApplyQuality(byte[] command, SourceStream source, CameraQuality quality,
             bool extendedFlags = true)
@@ -34,18 +37,17 @@ namespace V380Decoder.src
             command[flagsOffset] = command[flagsOffset + 1] = command[flagsOffset + 2] = value;
         }
 
-        internal static bool Start(Func<byte[], bool> send, bool flowControl)
+        internal static bool Start(Func<byte[], bool> send, OutputMode mode)
         {
             var start = new byte[256];
             BinaryPrimitives.WriteUInt32LittleEndian(start, 303);
             BinaryPrimitives.WriteUInt16LittleEndian(start.AsSpan(4), 0x3001);
             if (!send(start)) return false;
-            if (!flowControl) return true;
-
-            // Captured from V380 Pro: some v31 cameras need this after cmd 303.
+            // MediaStart is independent of flow ACKs. Captures contain it on LAN
+            // (including v32) and cloud; #27 confirms 0x1001 enables audio.
             var request = new byte[16];
             BinaryPrimitives.WriteUInt32LittleEndian(request, 0x2101);
-            BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(8), 0x1000);
+            BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(8), MediaSelector(mode));
             return send(request);
         }
 

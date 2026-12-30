@@ -517,7 +517,9 @@ public class ReconnectTests
         BinaryPrimitives.WriteUInt16LittleEndian(response.AsSpan(8), 20);
         await media.WriteAsync(response, ct);
         Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 256, ct)));
-        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 16, ct)));
+        byte[] mediaStart = await ReadBytes(media, 16, ct);
+        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(mediaStart));
+        Assert.Equal(0x1001u, BinaryPrimitives.ReadUInt32LittleEndian(mediaStart.AsSpan(8)));
     }
 
     private static async Task CheckFlowControl(TcpClient camera, CancellationToken ct, int count = 30, ushort expectedAck = 30)

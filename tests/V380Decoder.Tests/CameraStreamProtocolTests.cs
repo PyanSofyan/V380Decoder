@@ -16,17 +16,25 @@ public class CameraStreamProtocolTests
     [InlineData(31, 0, false)]
     [InlineData(32, 20, false)]
     [InlineData(32, 21, false)]
-    public void StartRequestIsLimitedToVerifiedFirmware(int device, int communication, bool extended)
+    public void FlowControlIsSourceSpecific(int device, int communication, bool lan)
     {
-        Assert.Equal(extended, CameraStreamProtocol.RequiresFlowControl((ushort)device, (ushort)communication));
+        Assert.Equal(lan, CameraStreamProtocol.RequiresFlowControl(SourceStream.Lan, (ushort)device, (ushort)communication));
+        Assert.True(CameraStreamProtocol.RequiresFlowControl(SourceStream.Cloud, (ushort)device, (ushort)communication));
+    }
+
+    [Theory]
+    [InlineData(OutputMode.Rtsp, 0x1001)]
+    [InlineData(OutputMode.Audio, 0x1001)]
+    [InlineData(OutputMode.Video, 0x1000)]
+    public void StartAlwaysRequestsMediaWithTheSelectedAudioMode(OutputMode mode, int selector)
+    {
         var commands = new List<byte[]>();
-        Assert.True(CameraStreamProtocol.Start(p => { commands.Add(p); return true; }, extended));
-        Assert.Equal(extended ? 2 : 1, commands.Count);
+        Assert.True(CameraStreamProtocol.Start(p => { commands.Add(p); return true; }, mode));
+        Assert.Equal(2, commands.Count);
         var start = new byte[256];
         start[0] = 0x2F; start[1] = 0x01; start[4] = 0x01; start[5] = 0x30;
         Assert.Equal(start, commands[0]);
-        if (extended)
-            Assert.Equal(new byte[] { 1, 0x21, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0 }, commands[1]);
+        Assert.Equal(new byte[] { 1, 0x21, 0, 0, 0, 0, 0, 0, (byte)(selector & 1), 0x10, 0, 0, 0, 0, 0, 0 }, commands[1]);
     }
 
     [Theory]
@@ -35,7 +43,7 @@ public class CameraStreamProtocolTests
     public void StartFailureStopsImmediately(int failAt)
     {
         int count = 0;
-        Assert.False(CameraStreamProtocol.Start(_ => ++count != failAt, true));
+        Assert.False(CameraStreamProtocol.Start(_ => ++count != failAt, OutputMode.Rtsp));
         Assert.Equal(failAt, count);
     }
 
@@ -171,18 +179,22 @@ public class CameraStreamProtocolTests
     }
 
     [Theory]
-    [InlineData(31, 20, true, SourceStream.Lan)]
-    [InlineData(31, 20, true, SourceStream.Cloud)]
-    [InlineData(30, 20, false, SourceStream.Lan)]
-    [InlineData(32, 21, false, SourceStream.Lan)]
-    public async Task CameraLoginAndStartKeepLegacyWireSequence(int device, int communication, bool extended, SourceStream source)
+    [InlineData(31, 20, true, SourceStream.Lan, OutputMode.Rtsp)]
+    [InlineData(31, 20, true, SourceStream.Cloud, OutputMode.Rtsp)]
+    [InlineData(30, 20, false, SourceStream.Lan, OutputMode.Rtsp)]
+    [InlineData(32, 20, false, SourceStream.Lan, OutputMode.Rtsp)]
+    [InlineData(32, 21, false, SourceStream.Lan, OutputMode.Audio)]
+    [InlineData(31, 21, false, SourceStream.Lan, OutputMode.Video)]
+    [InlineData(32, 1, true, SourceStream.Cloud, OutputMode.Rtsp)]
+    [InlineData(30, 0, true, SourceStream.Cloud, OutputMode.Video)]
+    public async Task CameraLoginStartsMediaAndSelectsAcksIndependently(int device, int communication, bool acknowledge, SourceStream source, OutputMode mode)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         var ct = deadline.Token;
         using var client = new V380Client("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port,
-            1, "test", "test", source, OutputMode.Rtsp, false);
+            1, "test", "test", source, mode, false);
         var auth = Task.Run(client.GetAuthTicket);
         using (var socket = await listener.AcceptTcpClientAsync(ct))
         {
@@ -202,6 +214,11 @@ public class CameraStreamProtocolTests
         var media = camera.GetStream();
         var cmd301 = await ReadBytes(media, 256, ct);
         Assert.Equal(301u, BinaryPrimitives.ReadUInt32LittleEndian(cmd301));
+        uint selector = mode == OutputMode.Video ? 0x1000u : 0x1001u;
+        if (source == SourceStream.Lan)
+            Assert.Equal(selector, BinaryPrimitives.ReadUInt32LittleEndian(cmd301.AsSpan(22)));
+        else
+            Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(cmd301.AsSpan(79)));
         Assert.False(client.PtzRight()); // no control commands may interrupt login
         var reply = new byte[32];
         BinaryPrimitives.WriteUInt32LittleEndian(reply, 401);
@@ -211,20 +228,16 @@ public class CameraStreamProtocolTests
         Assert.True(client.StartStream());
         var cmd303 = await ReadBytes(media, 256, ct);
         Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(cmd303));
-        if (extended)
-        {
-            var start = await ReadBytes(media, 16, ct);
-            Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(start));
-        }
+        var start = await ReadBytes(media, 16, ct);
+        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(start));
+        Assert.Equal(selector, BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8)));
 
         Assert.True(client.PtzRight());
         Assert.Equal(V380Commands.PTZ_RIGHT, await ReadBytes(media, 16, ct));
-        if (!extended) return;
-
         // A 12-byte service preamble isn't a media fragment. Valid audio,
         // video and other transport fragments count even if no frame is emitted.
         using var receiveCancellation = new CancellationTokenSource();
-        var receive = Task.Run(() => client.ReceiveFrames(OutputMode.Rtsp, null, receiveCancellation.Token));
+        var receive = Task.Run(() => client.ReceiveFrames(mode, null, receiveCancellation.Token));
         try
         {
             var preamble = new byte[12];
@@ -234,11 +247,22 @@ public class CameraStreamProtocolTests
             for (int i = 1; i <= 60; i++)
                 batch.Write(Fragment(i % 3 == 0 ? (byte)0x16 : i % 3 == 1 ? (byte)0x00 : (byte)0x5B));
             await media.WriteAsync(batch.ToArray(), ct);
-            for (int expected = 30; expected <= 60; expected += 30)
+            if (acknowledge)
             {
-                var ack = await ReadBytes(media, 16, ct);
-                Assert.Equal(0x138Du, BinaryPrimitives.ReadUInt32LittleEndian(ack));
-                Assert.Equal((ushort)expected, BinaryPrimitives.ReadUInt16LittleEndian(ack.AsSpan(4)));
+                for (int expected = 30; expected <= 60; expected += 30)
+                {
+                    var ack = await ReadBytes(media, 16, ct);
+                    Assert.Equal(0x138Du, BinaryPrimitives.ReadUInt32LittleEndian(ack));
+                    Assert.Equal((ushort)expected, BinaryPrimitives.ReadUInt16LittleEndian(ack.AsSpan(4)));
+                }
+            }
+            else
+            {
+                // EOF proves all transmitted fragments were consumed; there must
+                // be no pending acknowledgement on other LAN firmware.
+                camera.Client.Shutdown(SocketShutdown.Send);
+                await receive.WaitAsync(ct);
+                Assert.Equal(0, await media.ReadAsync(new byte[1], ct));
             }
         }
         finally

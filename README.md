@@ -52,10 +52,12 @@ and backoff waits observe cancellation. Reauthentication normally uses the same
 relay in cloud mode; bounded relay rediscovery can recover from media silence
 or repeated short sessions (see #22 and Cloud Streaming below).
 
-For device version 31 with media protocol 20, the decoder also sends the
-required stream request and periodic flow-control acknowledgements (#24).
-Other versions retain their existing wire sequence. Camera compatibility
-still depends on the firmware; additional physical-camera testing is welcome.
+After command `303`, the decoder sends the independent `MediaStart` request
+(`0x2101`) on both LAN and cloud: `0x1001` for RTSP/audio or `0x1000` for
+video-only output (#27). Periodic fragment acknowledgements (`0x138D`) are
+enabled on cloud connections and remain enabled on LAN for device version 31
+with media protocol 20 (#24). Camera compatibility still depends on the
+firmware; additional physical-camera testing is welcome.
 
 ## Audio compatibility
 
