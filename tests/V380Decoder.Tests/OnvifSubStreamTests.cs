@@ -26,17 +26,23 @@ public class OnvifSubStreamTests
     [Theory]
     [InlineData(OnvifSoap.Media1)]
     [InlineData(OnvifSoap.Media2)]
-    public void NativeModeAdvertisesOnlyVerifiedLowerResolutionWithIndependentUris(string service)
+    public void AutomaticModeAdvertisesNativeOrFallbackWithIndependentUris(string service)
     {
         var ctx = Context();
         ctx.Items[OnvifMedia.NativeModeKey] = true;
         var hd = new VideoStreamInfo(VideoCodec.H264, 1280, 720, 15);
         XNamespace ns = service;
-        Assert.Single(Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles"));
-        ctx.Items[OnvifMedia.SubInfoKey] = hd;
-        Assert.Single(Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles"));
-        Assert.Contains("NoProfile", Invoke(service, "GetStreamUri", hd,
-            new XElement(ns + "ProfileToken", "Profile_2"), ctx).ToString());
+        foreach (var unavailable in new VideoStreamInfo[] { null, hd, new(VideoCodec.H264, 1920, 1080, 15) })
+        {
+            ctx.Items[OnvifMedia.SubInfoKey] = unavailable;
+            var fallback = Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles").ToArray();
+            Assert.Equal(new[] { "Profile_1", "Profile_2" }, fallback.Select(p => (string)p.Attribute("token")));
+            Assert.Equal(new[] { 1280, 1280 }, fallback.Select(p => (int)p.Descendants(T + "Resolution").Single().Element(T + "Width")));
+            Assert.EndsWith("/sub", Invoke(service, "GetStreamUri", hd,
+                new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+            Assert.EndsWith("/snapshot/sub", Invoke(service, "GetSnapshotUri", hd,
+                new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+        }
         ctx.Items[OnvifMedia.SubInfoKey] = new VideoStreamInfo(VideoCodec.H264, 640, 360, 10, H264Profile: "Baseline");
         var profiles = Invoke(service, "GetProfiles", hd, ctx: ctx).Descendants(ns + "Profiles").ToArray();
         Assert.Equal(2, profiles.Length);
@@ -50,6 +56,30 @@ public class OnvifSubStreamTests
             new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
         Assert.EndsWith("/snapshot/sub", Invoke(service, "GetSnapshotUri", hd,
             new XElement(ns + "ProfileToken", "Profile_2"), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+    }
+
+    [Theory]
+    [InlineData(OnvifSoap.Media1, "Profile_H264_2", "VideoEnc_H264_2", "/live/h264/sub")]
+    [InlineData(OnvifSoap.Media2, "Profile_2", "VideoEnc_2", "/sub")]
+    public void MixedCodecSubstreamKeepsTokensWhenFallbackChanges(string service, string token,
+        string encoderToken, string path)
+    {
+        var ctx = Context();
+        ctx.Items[OnvifMedia.NativeModeKey] = true;
+        XNamespace ns = service;
+        var main = new VideoStreamInfo(VideoCodec.H265, 1280, 720, 15);
+        foreach (var sd in new VideoStreamInfo[] { null, new(VideoCodec.H264, 640, 360, 10) })
+        {
+            ctx.Items[OnvifMedia.SubInfoKey] = sd;
+            var profile = Invoke(service, "GetProfiles", main, ctx: ctx).Descendants(ns + "Profiles").Last();
+            Assert.Equal(token, (string)profile.Attribute("token"));
+            var config = Invoke(service, "GetVideoEncoderConfiguration", main,
+                new XElement(ns + "ConfigurationToken", encoderToken), ctx).Descendants(ns + "Configuration").Single();
+            Assert.Equal(encoderToken, (string)config.Attribute("token"));
+            Assert.Equal(sd != null || service == OnvifSoap.Media1 ? "H264" : "H265", config.Element(T + "Encoding").Value);
+            Assert.EndsWith(path, Invoke(service, "GetStreamUri", main,
+                new XElement(ns + "ProfileToken", token), ctx).Descendants().Single(e => e.Name.LocalName == "Uri").Value);
+        }
     }
 
     [Theory]

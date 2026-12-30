@@ -115,8 +115,10 @@ namespace V380Decoder.src
             if (rtsp?.NativeSubstream is { } nativeSub)
                 api.MapGet("/snapshot/sub", async (HttpContext ctx) =>
                 {
-                    var jpeg = await nativeSub.SnapshotAsync(ctx.RequestAborted);
-                    if (jpeg == null) return Results.Problem("Native SD snapshot is unavailable", statusCode: 503);
+                    var (hasNative, jpeg) = await nativeSub.SnapshotAsync(ctx.RequestAborted);
+                    if (!hasNative)
+                        jpeg = await client.snapshotManager.GetSnapshotAsync(timeoutMs: 5000, cancellation: ctx.RequestAborted);
+                    if (jpeg == null) return Results.Problem("No substream snapshot available yet", statusCode: 503);
                     ctx.Response.Headers.CacheControl = "no-cache";
                     return Results.File(jpeg, "image/jpeg");
                 });
@@ -161,7 +163,6 @@ namespace V380Decoder.src
                 api.MapPost("/api/quality/{quality}", (string quality, HttpContext ctx) =>
                 {
                     if (!secure) return Results.Problem("Changing quality requires --secure", statusCode: 403);
-                    if (rtsp?.NativeSubstream != null) return Results.Problem("Native substream mode keeps /live in HD", statusCode: 409);
                     // A non-simple header prevents cross-site browser forms from switching the live stream.
                     if (ctx.Request.Headers["X-V380-Quality"] != "change")
                         return Results.Problem("X-V380-Quality: change is required", statusCode: 400);

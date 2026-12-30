@@ -247,24 +247,6 @@ namespace V380Decoder.src
 
             if (method is "DESCRIBE" or "SETUP")
             {
-                bool subSource = IsSubPath(url);
-                if (listenerServer.NativeSubstream != null)
-                {
-                    if (sourcePinned && subRequested != subSource)
-                    { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
-                    lock (sourceGate)
-                    {
-                        if (!alive) return;
-                        if (!sourcePinned && subSource)
-                        {
-                            sourceLease = listenerServer.NativeSubstream.Acquire();
-                            server = sourceLease.Server;
-                            tcp.ReceiveTimeout = 30000; // abandoned DESCRIBE must release the camera
-                        }
-                        subRequested = subSource;
-                        sourcePinned = true;
-                    }
-                }
                 string[] parts = Uri.TryCreate(url, UriKind.Absolute, out var target)
                     ? target.AbsolutePath.Split('/') : [];
                 bool h264 = parts.Contains("h264"), jpeg = parts.Contains("mjpeg");
@@ -274,6 +256,27 @@ namespace V380Decoder.src
                 if (routePinned && route != requested)
                 { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
                 route = requested;
+                bool subSource = IsSubPath(url);
+                if (listenerServer.NativeSubstream is { } nativeSub)
+                {
+                    if (sourcePinned && subRequested != subSource)
+                    { Send($"RTSP/1.0 459 Aggregate Operation Not Allowed\r\nCSeq: {cseq}\r\n\r\n"); return; }
+                    // Do not block Close while an independent camera login is pending.
+                    var lease = !sourcePinned && subSource
+                        ? nativeSub.AcquireNativeAsync().GetAwaiter().GetResult() : null;
+                    lock (sourceGate)
+                    {
+                        if (!alive) { lease?.Dispose(); return; }
+                        if (!sourcePinned && subSource)
+                        {
+                            sourceLease = lease;
+                            server = lease?.Server ?? listenerServer;
+                            tcp.ReceiveTimeout = 30000;
+                        }
+                        subRequested = subSource;
+                        sourcePinned = true;
+                    }
+                }
             }
 
             switch (method)
@@ -301,7 +304,7 @@ namespace V380Decoder.src
                     }
 
                 case "SETUP":
-                    if (sourceLease != null && !videoNegotiated)
+                    if (listenerServer.NativeSubstream != null && subRequested && !videoNegotiated)
                     {
                         try { NegotiateVideo(true); }
                         catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
@@ -370,7 +373,7 @@ namespace V380Decoder.src
                         // Enable enqueueing before the reply, but hold mediaState
                         // so no RTP is sent before the PLAY response (or RTP-Info).
                         playing = true;
-                        if (sourceLease != null) tcp.ReceiveTimeout = 0;
+                        if (subRequested) tcp.ReceiveTimeout = 0;
                         Reply(cseq, "Session: 1", "RTP-Info: " + string.Join(",", trackInfo));
                         if (mediaThread == null)
                         {
