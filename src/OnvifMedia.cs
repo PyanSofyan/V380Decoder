@@ -6,7 +6,7 @@ namespace V380Decoder.src;
 internal static class OnvifMedia
 {
     private static readonly XNamespace T = OnvifSoap.Schema;
-    // Legacy profiles share a feed; native mode advertises only verified independent SD.
+    // Sub profile prefers confirmed native SD, otherwise advertises the main feed.
     internal const int ProfileCount = 2;
     internal const string NativeModeKey = "V380.NativeSubstream";
     internal const string MainInfoKey = "V380.NativeSubstream.MainInfo";
@@ -17,10 +17,10 @@ internal static class OnvifMedia
     private static bool NeedsCompatibility(bool media2, VideoStreamInfo info) =>
         info.Codec == VideoCodec.Mjpeg || (!media2 && info.Codec == VideoCodec.H265);
 
-    private static MediaProfile MakeProfile(bool media2, string cameraName, bool sub, VideoStreamInfo rawInfo)
+    private static MediaProfile MakeProfile(bool media2, string cameraName, bool sub, VideoStreamInfo rawInfo, bool? tokenCompatibility = null)
     {
         bool compatibility = NeedsCompatibility(media2, rawInfo);
-        string suffix = compatibility ? (sub ? "H264_2" : "H264") : (sub ? "2" : "1");
+        string suffix = (tokenCompatibility ?? compatibility) ? (sub ? "H264_2" : "H264") : (sub ? "2" : "1");
         return new("Profile_" + suffix, "VideoEnc_" + suffix, CameraName.ProfileName(cameraName, sub), sub,
             compatibility ? H264CompatibilityStream.OutputInfo(rawInfo) : rawInfo, compatibility);
     }
@@ -30,11 +30,11 @@ internal static class OnvifMedia
     {
         var primary = MakeProfile(media2, cameraName, false, main);
         if (!nativeMode) return [primary, MakeProfile(media2, cameraName, true, main)];
-        if (!NativeSubstream.IsLowerResolution(main, sub)) return [primary];
+        if (!NativeSubstream.IsLowerResolution(main, sub)) return [primary, MakeProfile(media2, cameraName, true, main)];
         if (NeedsCompatibility(media2, sub) &&
             (sub.Codec == VideoCodec.Mjpeg ? FFmpegResolver.Current?.MjpegCompatibility != true :
                 FFmpegResolver.Current?.H264Compatibility != true)) return [primary];
-        return [primary, MakeProfile(media2, cameraName, true, sub)];
+        return [primary, MakeProfile(media2, cameraName, true, sub, primary.Compatibility)];
     }
 
     private static XElement E(string name, object value) => new(T + name, value);
@@ -124,7 +124,7 @@ internal static class OnvifMedia
 
         // Never search the SOAP body with regex or rewrite serialized XML.
         // Match only the exact, namespace-qualified request parameters.
-        // The list contains only measured native SD profiles in dual-stream mode.
+        // Profile and encoder tokens remain stable when switching SD availability.
         string profileParameter = media2 && action == "GetProfiles" ? "Token" : "ProfileToken";
         if (request.Operation.Elements(ns + profileParameter).Skip(1).Any() ||
             request.Operation.Elements(ns + "ConfigurationToken").Skip(1).Any())
@@ -157,7 +157,7 @@ internal static class OnvifMedia
                 if ((media2 && protocol != null && protocol != "RtspUnicast" && protocol != "RTSP") ||
                     (!media2 && (streamType == "RTP-Multicast" || protocol == "HTTP")))
                     return OnvifSoap.Fault("ActionNotSupported", "Only unicast RTSP streaming is supported");
-                string uri = selectedProfile.IsSub ? OnvifEndpoints.SubStreamUri(ctx, rtspPort, selectedProfile.Compatibility) :
+                string uri = selectedProfile.IsSub ? OnvifEndpoints.SubStreamUri(ctx, rtspPort, selectedProfile.Compatibility || (!media2 && compatibility)) :
                     selectedProfile.Compatibility ? OnvifEndpoints.CompatibilityStreamUri(ctx, rtspPort) : OnvifEndpoints.StreamUri(ctx, rtspPort);
                 return media2 ? Reply(new XElement(ns + "Uri", uri)) : Reply(new XElement(ns + "MediaUri",
                     E("Uri", uri), E("InvalidAfterConnect", false), E("InvalidAfterReboot", false), E("Timeout", "PT0S")));

@@ -26,7 +26,9 @@ namespace V380Decoder.src
         internal VideoStreamInfo LastConfirmedVideoInfo { get { lock (sdpLock) return lastConfirmedVideoInfo; } }
         internal VideoStreamInfo ConfirmedVideoInfo { get { lock (sdpLock) return SourceReady ? videoInfo : null; } }
 
-        internal void EnableNativeSubstream(Func<V380Client> factory) => NativeSubstream = new(this, factory);
+        internal void EnableNativeSubstream(Func<V380Client> factory, Func<bool> shouldProbe = null,
+            TimeSpan? probeTimeout = null, TimeSpan? retryDelay = null) =>
+            NativeSubstream = new(this, factory, shouldProbe, probeTimeout, retryDelay);
         internal RtspServer CreateSubMediaServer(Func<VideoStreamInfo, bool> allowed, TimeSpan wait) =>
             new(0, secure, username, password, AudioCodec, cameraName)
             { sessions = this.sessions, subMediaEngine = true, sourceAllowed = allowed, SdpWaitTimeout = wait };
@@ -175,6 +177,7 @@ namespace V380Decoder.src
                     jpegRtpAvailable = false;
                     incompatibleJpegFrames = 0;
                     waitingForQualityVideo = qualityChange || waitingForQualityVideo;
+                    if (qualityChange) lastConfirmedVideoInfo = null;
                     videoInfo = new(VideoCodec.H264, 1280, 720, 12, false);
                     Monitor.PulseAll(sdpLock);
                 }
