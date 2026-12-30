@@ -154,6 +154,13 @@ converted video does not retain source timing. The log reports
 `timing=validated-camera-ms` or `timing=receipt` on transitions.
 Validation-loss lines include the precise reason, track, measured relative
 deviation (`observed_ms`) and applicable bound (`limit_ms`) when available.
+For audio cadence failures and non-increasing audio timestamps, diagnostics
+also include decoded `audio_samples`, `audio_duration_ms`, the relative
+`source_delta_ms` and `receipt_delta_ms`, and `audio_lead_before_ms`.
+For `AudioCadence`, `observed_ms` is the accumulated lead after the current
+block; for `NonIncreasing`, it is the source timestamp delta, and cadence
+is not updated. The audio cadence limit and initial source/receipt rate
+error limit are separate constants, both currently 200 ms.
 Trial-rejection logs are rate-limited to one per 15 seconds, but all rejected
 observations are counted. The authenticated metrics API and Zabbix template
 expose mode, cumulative active/elapsed time, active share, activations,

@@ -64,6 +64,93 @@ public class RtspCameraClockDiagnosticsTests
     }
 
     [Fact]
+    public void AudioCadenceDiagnosticsShowAccumulatedLeadAndReceiptDelta()
+    {
+        var clock = Confirm();
+        // 505 decoded samples = 63.125 ms, while source time advances by 40 ms.
+        for (long i = 2040; i <= 2320; i += 40)
+        {
+            clock.Map(true, Epoch + (ulong)i, i * Ms);
+            clock.Map(false, Epoch + (ulong)i, i * Ms, 505);
+            Assert.True(clock.Active);
+        }
+
+        clock.Map(true, Epoch + 2360, 2360 * Ms);
+        Assert.Equal(2364 * Ms, clock.Map(false, Epoch + 2360, 2364 * Ms, 505));
+        Assert.False(clock.Active);
+        var diagnostic = clock.LastRejection;
+        Assert.Equal(CameraClockReason.AudioCadence, diagnostic.Reason);
+        Assert.Equal(208.125d, diagnostic.ObservedMs);
+        Assert.Equal(200d, diagnostic.LimitMs);
+        Assert.Equal("reason=AudioCadence track=audio observed_ms=208.125 limit_ms=200" +
+            " audio_samples=505 audio_duration_ms=63.125 source_delta_ms=40" +
+            " receipt_delta_ms=44 audio_lead_before_ms=185", diagnostic.Describe());
+    }
+
+    [Fact]
+    public void AudioCadenceThresholdStillAllowsExactly200Ms()
+    {
+        var clock = Confirm();
+        for (long i = 2040; i <= 2200; i += 40)
+        {
+            clock.Map(true, Epoch + (ulong)i, i * Ms);
+            clock.Map(false, Epoch + (ulong)i, i * Ms, 640);
+            Assert.True(clock.Active);
+        }
+
+        clock.Map(true, Epoch + 2240, 2240 * Ms);
+        clock.Map(false, Epoch + 2240, 2240 * Ms, 321);
+        Assert.False(clock.Active);
+        Assert.Equal(CameraClockReason.AudioCadence, clock.LastRejection.Reason);
+        Assert.Equal(200.125d, clock.LastRejection.ObservedMs);
+        Assert.Equal(200d, clock.LastRejection.LimitMs);
+        Assert.Contains("audio_lead_before_ms=200", clock.LastRejection.Describe());
+    }
+
+    [Theory]
+    [InlineData(2040, 0)]
+    [InlineData(2039, -1)]
+    public void NonIncreasingAudioShowsContextWithoutApplyingCadence(int source, int delta)
+    {
+        var clock = Confirm();
+        clock.Map(true, Epoch + 2040, 2040 * Ms);
+        clock.Map(false, Epoch + 2040, 2040 * Ms, 505);
+        Assert.True(clock.Active);
+
+        clock.Map(true, Epoch + 2080, 2080 * Ms);
+        clock.Map(false, Epoch + (ulong)source, 2080 * Ms, 505);
+        Assert.False(clock.Active);
+        var diagnostic = clock.LastRejection;
+        Assert.Equal(CameraClockReason.NonIncreasing, diagnostic.Reason);
+        Assert.Equal((double)delta, diagnostic.ObservedMs);
+        Assert.Equal(0d, diagnostic.LimitMs);
+        Assert.Equal($"reason=NonIncreasing track=audio observed_ms={delta} limit_ms=0" +
+            " audio_samples=505 audio_duration_ms=63.125" +
+            $" source_delta_ms={delta} receipt_delta_ms=40 audio_lead_before_ms=23.125",
+            diagnostic.Describe());
+    }
+
+    [Fact]
+    public void AudioFailureDetailsAreRetainedInClockMetrics()
+    {
+        var time = new ManualTime();
+        var clock = new RtspMediaClock(time, 0, 0, useCameraClock: true);
+        Feed(clock, time, 0, 2000);
+        time.At(2040);
+        clock.VideoTimestamp(clock.Now, sourceMs: Epoch + 2040);
+        clock.AudioTimestamp(4000, clock.Now, Epoch + 2040);
+        var metrics = clock.GetCameraClockMetrics();
+
+        Assert.Equal("receipt", metrics.Mode);
+        Assert.Equal(1, metrics.LossCount(CameraClockReason.AudioCadence));
+        Assert.Equal("reason=AudioCadence track=audio observed_ms=460 limit_ms=200" +
+            " audio_samples=4000 audio_duration_ms=500 source_delta_ms=40" +
+            " receipt_delta_ms=40 audio_lead_before_ms=0", metrics.LastLoss);
+        Assert.Equal(metrics.LastLoss, metrics.LastRejection);
+        Assert.DoesNotContain(Epoch.ToString(), metrics.LastLoss);
+    }
+
+    [Fact]
     public void StaleOtherTrackAndTrialTimeoutAreDistinct()
     {
         var clock = Confirm();

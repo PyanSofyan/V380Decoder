@@ -10,7 +10,8 @@ internal sealed class RtspCameraClock
     private const long MinObservation = 2000 * Ms;
     private const long MaxObservation = 6000 * Ms;
     private const long MaxTrackGap = 1000 * Ms;
-    private const long MaxRateError = 200 * Ms;
+    private const long MaxRateError = 200 * Ms; // initial source/receipt clock validation
+    private const long MaxAudioCadenceError = 200 * Ms; // decoded audio vs. source clock
     private const long MaxInitialSkew = 150 * Ms;
     private const long MaxBehind = 500 * Ms;
     private const long MaxAhead = 100 * Ms;
@@ -43,6 +44,9 @@ internal sealed class RtspCameraClock
         LastRejection = default;
     }
 
+    private static long AudioDurationTicks(uint samples) =>
+        (long)samples * TimeSpan.TicksPerSecond / RtspMediaClock.AudioRate;
+
     internal long Map(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples = 0)
     {
         // Missing/unsupported timestamps invalidate both tracks. Never use
@@ -71,8 +75,17 @@ internal sealed class RtspCameraClock
         {
             long delta = source - current.LastSource;
             if (delta <= 0)
+            {
+                // Capture audio context before restarting, without updating
+                // cadence for a duplicate or backward source timestamp.
+                CameraClockAudioDiagnostic? audioDiagnostic = !isVideo && audioSamples != 0
+                    ? new CameraClockAudioDiagnostic(audioSamples, AudioDurationTicks(audioSamples),
+                        delta, receipt - current.LastReceipt, current.AudioLead)
+                    : null;
                 return Restart(isVideo, raw, receipt,
-                    CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0));
+                    CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0,
+                        audioDiagnostic));
+            }
             if (delta > MaxTrackGap)
                 return Restart(isVideo, raw, receipt,
                     CameraClockDiagnostic.Relative(CameraClockReason.SourceGap, isVideo, delta, MaxTrackGap));
@@ -101,11 +114,15 @@ internal sealed class RtspCameraClock
         // samples. Gaps are allowed; do not bank arbitrary gap credit.
         if (!isVideo && current.Count != 0 && audioSamples != 0)
         {
-            long duration = (long)audioSamples * TimeSpan.TicksPerSecond / RtspMediaClock.AudioRate;
-            current.AudioLead = Math.Max(0, current.AudioLead + duration - (source - current.LastSource));
-            if (current.AudioLead > MaxRateError)
+            long duration = AudioDurationTicks(audioSamples);
+            long sourceDelta = source - current.LastSource;
+            long leadBefore = current.AudioLead;
+            current.AudioLead = Math.Max(0, leadBefore + duration - sourceDelta);
+            if (current.AudioLead > MaxAudioCadenceError)
                 return Restart(isVideo, raw, receipt,
-                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead, MaxRateError));
+                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead,
+                        MaxAudioCadenceError, new CameraClockAudioDiagnostic(audioSamples, duration,
+                            sourceDelta, receipt - current.LastReceipt, leadBefore)));
         }
 
         if (current.Count == 0)
