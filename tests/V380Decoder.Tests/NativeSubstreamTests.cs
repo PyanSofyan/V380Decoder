@@ -52,8 +52,9 @@ public class NativeSubstreamTests
             await secondary.GetStream().WriteAsync(Video(ignoreSd), ct);
             foreach (var response in await Task.WhenAll(firstSdp, secondSdp))
             {
-                Assert.StartsWith(ignoreSd ? "RTSP/1.0 503" : "RTSP/1.0 200", response);
-                if (!ignoreSd)
+                Assert.StartsWith("RTSP/1.0 200", response);
+                if (ignoreSd) Assert.Contains(Convert.ToBase64String(RtspSdpTests.HighSps), response);
+                else
                 {
                     Assert.Contains(Convert.ToBase64String(RtspSdpTests.Sps), response);
                     Assert.DoesNotContain(Convert.ToBase64String(RtspSdpTests.HighSps), response);
@@ -76,7 +77,19 @@ public class NativeSubstreamTests
                 Assert.Equal(64, main.NativeSubstream.CachedInfo.Width);
                 second.Dispose();
             }
-            else Assert.Null(main.NativeSubstream.CachedInfo);
+            else
+            {
+                Assert.Null(main.NativeSubstream.CachedInfo);
+                Assert.Null(await main.NativeSubstream.ProbeAsync(ct));
+                Assert.False((await main.NativeSubstream.SnapshotAsync(ct)).HasNative);
+                await Play(first, "/sub");
+                await primary.GetStream().WriteAsync(Video(true), ct);
+                Assert.Equal(RtspSdpTests.HighSps, await ReadSps(first, ct));
+                using var third = await RtspSdpTests.Connect(main);
+                Assert.Contains(Convert.ToBase64String(RtspSdpTests.HighSps),
+                    await RtspSdpTests.Request(third, Describe("/sub")));
+                Assert.False(listener.Pending()); // failed SD probe is shared/cached
+            }
             Assert.Equal(0, await secondary.GetStream().ReadAsync(new byte[1], ct));
             // SD teardown must not reset HD parameters or its camera session.
             using var laterHd = await RtspSdpTests.Connect(main);
@@ -90,6 +103,71 @@ public class NativeSubstreamTests
             stop.Cancel();
             try { await hdWorker.WaitAsync(TimeSpan.FromSeconds(6)); } finally { main.Dispose(); }
         }
+    }
+
+    [Fact]
+    public async Task MissingSdFallsBackAndNewViewersRetryWithoutMovingExistingSession()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        V380Client Create(CameraQuality quality) => new("127.0.0.1", port, 1, "test", "test",
+            SourceStream.Lan, OutputMode.Rtsp, false, quality: quality);
+        var main = new RtspServer(0, false, "", "");
+        using var hd = Create(CameraQuality.Hd);
+        main.EnableNativeSubstream(() => Create(CameraQuality.Sd),
+            probeTimeout: TimeSpan.FromSeconds(1), retryDelay: TimeSpan.FromMilliseconds(300));
+        main.Start();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var hdWorker = Task.Run(() => hd.RunConnectionLoop(main, stop.Token));
+        try
+        {
+            using var primary = await ConnectCamera(listener, 200, CameraQuality.Hd, ct);
+            await primary.GetStream().WriteAsync(Video(true), ct);
+            using var hdViewer = await RtspSdpTests.Connect(main);
+            Assert.StartsWith("RTSP/1.0 200", await RtspSdpTests.Request(hdViewer, Describe("/live")));
+            using var fallback = await RtspSdpTests.Connect(main);
+            var fallbackSdp = RtspSdpTests.Request(fallback, Describe("/sub"));
+            using var silent = await ConnectCamera(listener, 201, CameraQuality.Sd, ct);
+            Assert.Contains(Convert.ToBase64String(RtspSdpTests.HighSps), await fallbackSdp);
+            await Play(fallback, "/sub");
+            Assert.Equal(0, await silent.GetStream().ReadAsync(new byte[1], ct));
+            await Task.Delay(350, ct);
+            using var native = await RtspSdpTests.Connect(main);
+            var nativeSdp = RtspSdpTests.Request(native, Describe("/sub"));
+            using var secondary = await ConnectCamera(listener, 202, CameraQuality.Sd, ct);
+            await secondary.GetStream().WriteAsync(Video(false), ct);
+            Assert.Contains(Convert.ToBase64String(RtspSdpTests.Sps), await nativeSdp);
+            await Play(native, "/sub");
+            await primary.GetStream().WriteAsync(Video(true), ct);
+            await secondary.GetStream().WriteAsync(Video(false), ct);
+            Assert.Equal(RtspSdpTests.HighSps, await ReadSps(fallback, ct));
+            Assert.Equal(RtspSdpTests.Sps, await ReadSps(native, ct));
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await hdWorker.WaitAsync(TimeSpan.FromSeconds(6)); } finally { main.Dispose(); }
+        }
+    }
+
+    [Fact]
+    public async Task PrimarySdDoesNotOpenSecondConnection()
+    {
+        var main = new RtspServer(0, false, "", "");
+        int attempts = 0;
+        main.EnableNativeSubstream(() => { Interlocked.Increment(ref attempts); throw new IOException(); },
+            shouldProbe: () => false);
+        try
+        {
+            Assert.Null(await main.NativeSubstream.AcquireNativeAsync());
+            Assert.Null(await main.NativeSubstream.ProbeAsync(CancellationToken.None));
+            Assert.False((await main.NativeSubstream.SnapshotAsync(CancellationToken.None)).HasNative);
+            Assert.Equal(0, attempts);
+        }
+        finally { main.Dispose(); }
     }
 
     private static async Task Play(TcpClient viewer, string path)

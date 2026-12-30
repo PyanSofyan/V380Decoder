@@ -31,14 +31,11 @@ if (args.Length > 0)
     AudioOutputFormat audioFormat;
     RtspAudioCodec rtspAudioCodec;
     bool enableOnvif = ArgParser.GetArg(args, "--enable-onvif", false);
-    bool nativeSubstream = ArgParser.GetArg(args, "--native-substream", false);
     try
     {
         relayRefreshMinutes = ArgParser.GetRelayRefreshMinutes(args,
             Environment.GetEnvironmentVariable(ArgParser.RelayRefreshEnvironmentVariable));
         quality = CameraQualityOption.Parse(ArgParser.GetArg(args, "--quality", "hd"));
-        if (nativeSubstream && (output != "rtsp" || quality != CameraQuality.Hd))
-            throw new ArgumentException("--native-substream requires --output rtsp and --quality hd.");
         audioFormat = AudioOutput.Parse(ArgParser.GetArg(args, "--audio-format", "pcma"));
         rtspAudioCodec = output is "audio" or "video" ? RtspAudioCodec.Pcma : RtspAudio.FromOutputFormat(audioFormat);
         RtspAudio.ValidateOnvif(rtspAudioCodec, enableOnvif && output != "audio" && output != "video");
@@ -146,11 +143,11 @@ if (args.Length > 0)
             password,
             rtspAudioCodec,
             cameraName);
-        if (nativeSubstream)
-            rtsp.EnableNativeSubstream(() => new V380Client(
-                sourceStream == SourceStream.Cloud ? relayIp : ip, port, (uint)id,
-                username, password, sourceStream, OutputMode.Rtsp, false, audioFormat,
-                rtspAudioCodec, CameraQuality.Sd, relayRefreshMinutes));
+        rtsp.EnableNativeSubstream(() => new V380Client(
+            sourceStream == SourceStream.Cloud ? relayIp : ip, port, (uint)id,
+            username, password, sourceStream, OutputMode.Rtsp, false, audioFormat,
+            rtspAudioCodec, CameraQuality.Sd, relayRefreshMinutes),
+            shouldProbe: () => client.RequestedQuality == CameraQuality.Hd);
         rtsp.Start();
 
         webServer = new(
@@ -255,9 +252,6 @@ OUTPUT OPTIONS:
                          rtsp  - RTSP stream server (default)
 
   --quality <sd|hd>     Requested camera quality: sd (0), hd (1, default).
-
-  --native-substream    Experimental independent on-demand native SD (HD stays on /live).
-                         Requires --output rtsp and --quality hd.
 
   --audio-format <type>  Audio format: pcma (default), pcmu, pcm (16-bit PCM),
                          aac (native AAC ADTS stdout / RFC 3640 RTSP),

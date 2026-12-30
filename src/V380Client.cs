@@ -34,6 +34,8 @@ namespace V380Decoder.src
         private CameraQuality? connectedQuality;
         private CancellationTokenSource qualityAttempt;
 
+        internal CameraQuality RequestedQuality { get { lock (qualityLock) return requestedQuality; } }
+
         internal QualityResponse GetQualityState()
         {
             lock (qualityLock)

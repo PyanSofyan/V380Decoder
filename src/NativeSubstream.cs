@@ -7,11 +7,12 @@ internal sealed class NativeSubstream : IDisposable
     private readonly object gate = new();
     private readonly RtspServer main;
     private readonly Func<V380Client> createClient;
-    private readonly TimeSpan probeTimeout;
+    private readonly TimeSpan probeTimeout, retryDelay;
+    private readonly Func<bool> shouldProbe;
     private Generation current;
     private Task previous = Task.CompletedTask;
     private VideoStreamInfo cached;
-    private long retryAfter;
+    private long retryAfter, cachedUntil;
     private bool disposed;
 
     private sealed class Generation(RtspServer server)
@@ -23,11 +24,14 @@ internal sealed class NativeSubstream : IDisposable
         internal int Demand;
     }
 
-    internal NativeSubstream(RtspServer main, Func<V380Client> createClient, TimeSpan? probeTimeout = null)
+    internal NativeSubstream(RtspServer main, Func<V380Client> createClient, Func<bool> shouldProbe = null,
+        TimeSpan? probeTimeout = null, TimeSpan? retryDelay = null)
     {
         this.main = main;
         this.createClient = createClient;
         this.probeTimeout = probeTimeout ?? TimeSpan.FromSeconds(8);
+        this.retryDelay = retryDelay ?? TimeSpan.FromSeconds(15);
+        this.shouldProbe = shouldProbe ?? (() => true);
     }
 
     internal static bool IsLowerResolution(VideoStreamInfo hd, VideoStreamInfo sd) =>
@@ -45,11 +49,11 @@ internal sealed class NativeSubstream : IDisposable
         public void Dispose() => Interlocked.Exchange(ref release, null)?.Invoke();
     }
 
-    internal Lease Acquire()
+    private Lease Acquire()
     {
         lock (gate)
         {
-            if (disposed) throw new IOException("Native SD source is closed");
+            if (disposed || !shouldProbe() || Environment.TickCount64 < retryAfter) return null;
             if (current == null)
             {
                 var generation = new Generation(main.CreateSubMediaServer(Allowed, probeTimeout));
@@ -87,9 +91,7 @@ internal sealed class NativeSubstream : IDisposable
         lock (gate)
         {
             if (--g.Demand != 0 || !ReferenceEquals(current, g)) return;
-            var info = g.Server.LastConfirmedVideoInfo;
-            if (Allowed(info)) cached = info;
-            else if (info != null) cached = null;
+
             current = null;
             g.Stop.Cancel();
             previous = g.Worker.ContinueWith(_ => g.Stop.Dispose(), TaskScheduler.Default);
@@ -102,11 +104,60 @@ internal sealed class NativeSubstream : IDisposable
         {
             lock (gate)
             {
-                // Never advertise a stale resolution after a different format
-                // was observed on the current connection.
-                var info = current?.Server.LastConfirmedVideoInfo ?? cached;
+                long now = Environment.TickCount64;
+                if (disposed || !shouldProbe() || now < retryAfter) return null;
+                // Prefer current, confirmed media over a bounded observation cache.
+                var info = current != null ? current.Server.ConfirmedVideoInfo :
+                    now < cachedUntil ? cached : null;
                 return Allowed(info) ? info : null;
             }
+        }
+    }
+
+    // All consumers use the same source decision. Never hand a native lease
+    // to a client before the camera has provided independently verified SD.
+    internal async Task<Lease> AcquireNativeAsync(CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var lease = Acquire();
+        if (lease == null) return null;
+        bool retained = false;
+        try
+        {
+            long start = Environment.TickCount64;
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (!shouldProbe()) return null;
+                var info = lease.Server.ConfirmedVideoInfo;
+                if (Allowed(info))
+                {
+                    lock (gate)
+                    {
+                        if (disposed) return null;
+                        cached = info;
+                        cachedUntil = Environment.TickCount64 + 60000;
+                        retryAfter = 0;
+                    }
+                    retained = true;
+                    return lease;
+                }
+                // Once both formats are known, an ignored SD request is a
+                // definitive failure; no need to wait out the probe timeout.
+                if ((info?.Known == true && main.LastConfirmedVideoInfo?.Known == true) ||
+                    Environment.TickCount64 - start >= probeTimeout.TotalMilliseconds) break;
+                await Task.Delay(50, cancellation).ConfigureAwait(false);
+            }
+            lock (gate)
+            {
+                cached = null;
+                retryAfter = Environment.TickCount64 + (long)retryDelay.TotalMilliseconds;
+            }
+            return null;
+        }
+        finally
+        {
+            if (!retained) lease.Dispose();
         }
     }
 
@@ -114,44 +165,18 @@ internal sealed class NativeSubstream : IDisposable
     {
         var known = CachedInfo;
         if (known != null) return known;
-        lock (gate)
-            if (disposed || Environment.TickCount64 < retryAfter) return null;
-        using var lease = Acquire();
-        long start = Environment.TickCount64;
-        try
-        {
-            while (Environment.TickCount64 - start < probeTimeout.TotalMilliseconds)
-            {
-                var info = lease.Server.ConfirmedVideoInfo;
-                if (info != null) return Allowed(info) ? info : null;
-                await Task.Delay(50, cancellation);
-            }
-            return null;
-        }
-        finally
-        {
-            if (lease.Server.ConfirmedVideoInfo is not { } info || !Allowed(info))
-                lock (gate) retryAfter = Environment.TickCount64 + 15000;
-        }
+        using var lease = await AcquireNativeAsync(cancellation).ConfigureAwait(false);
+        return lease?.Server.ConfirmedVideoInfo;
     }
 
-    internal async Task<byte[]> SnapshotAsync(CancellationToken cancellation)
+    internal async Task<(bool HasNative, byte[] Jpeg)> SnapshotAsync(CancellationToken cancellation)
     {
-        using var lease = Acquire();
-        long start = Environment.TickCount64;
-        while (Environment.TickCount64 - start < probeTimeout.TotalMilliseconds)
-        {
-            V380Client client;
-            lock (gate) client = current?.Client;
-            var info = lease.Server.ConfirmedVideoInfo;
-            if (info != null)
-            {
-                if (!Allowed(info)) return null;
-                if (client != null) return await client.snapshotManager.GetSnapshotAsync(cancellation: cancellation);
-            }
-            await Task.Delay(50, cancellation);
-        }
-        return null;
+        using var lease = await AcquireNativeAsync(cancellation).ConfigureAwait(false);
+        if (lease == null) return (false, null);
+        V380Client client;
+        lock (gate) client = current?.Server == lease.Server ? current.Client : null;
+        // A decoding failure is not evidence that the native stream is absent.
+        return (true, client == null ? null : await client.snapshotManager.GetSnapshotAsync(cancellation: cancellation));
     }
 
     public void Dispose()
