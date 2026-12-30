@@ -17,13 +17,18 @@ internal sealed class RtspMediaClock
     private long video = -1, converted = -1, audioNext = -1;
     private bool audioDiscontinuity;
     private readonly RtspCameraClock cameraClock;
+    private readonly RtspCameraClockDiagnostics cameraClockDiagnostics;
     private bool compatibilityTiming;
     private readonly uint videoOffset, audioOffset;
 
     internal RtspMediaClock(TimeProvider time = null, uint? videoOffset = null, uint? audioOffset = null, bool useCameraClock = false)
     {
         this.time = time ?? TimeProvider.System;
-        if (useCameraClock) cameraClock = new();
+        if (useCameraClock)
+        {
+            cameraClock = new();
+            cameraClockDiagnostics = new();
+        }
         origin = this.time.GetTimestamp();
         utcOrigin = this.time.GetUtcNow();
         this.videoOffset = videoOffset ?? BinaryPrimitives.ReadUInt32BigEndian(RandomNumberGenerator.GetBytes(4));
@@ -73,12 +78,24 @@ internal sealed class RtspMediaClock
         if (cameraClock == null || compatibilityTiming) return receipt;
         bool wasActive = cameraClock.Active;
         long mapped = cameraClock.Map(isVideo, sourceMs, receipt, audioSamples);
-        if (wasActive != cameraClock.Active)
+        var rejection = cameraClock.LastRejection;
+        bool changed = wasActive != cameraClock.Active;
+        if (rejection.Reason != CameraClockReason.None || changed)
         {
-            audioDiscontinuity = true;
-            Console.Error.WriteLine(cameraClock.Active
-                ? "[RTSP] timing=validated-camera-ms"
-                : "[RTSP] timing=receipt (camera clock validation lost)");
+            long now = ElapsedTicks(Now);
+            if (rejection.Reason != CameraClockReason.None)
+                cameraClockDiagnostics.Rejected(rejection, now, wasActive);
+            if (changed)
+            {
+                audioDiscontinuity = true;
+                if (cameraClock.Active)
+                {
+                    cameraClockDiagnostics.Activated(now);
+                    Console.Error.WriteLine("[RTSP] timing=validated-camera-ms");
+                }
+                else
+                    Console.Error.WriteLine("[RTSP] timing=receipt (camera clock validation lost) " + rejection.Describe());
+            }
         }
         return mapped;
     }
@@ -88,20 +105,31 @@ internal sealed class RtspMediaClock
         get { lock (gate) return cameraClock?.Active == true; }
     }
 
-    private void ResetCameraClockLocked()
+    internal RtspCameraClockMetrics GetCameraClockMetrics()
+    {
+        lock (gate)
+            return cameraClockDiagnostics?.Snapshot(ElapsedTicks(Now), compatibilityTiming)
+                ?? RtspCameraClockMetrics.Disabled;
+    }
+
+    private void ResetCameraClockLocked(CameraClockReason reason)
     {
         if (cameraClock?.Active == true)
-            Console.Error.WriteLine("[RTSP] timing=receipt (camera clock reset)");
+        {
+            cameraClockDiagnostics.ExplicitReset(reason, ElapsedTicks(Now));
+            Console.Error.WriteLine("[RTSP] timing=receipt (camera clock reset) " +
+                new CameraClockDiagnostic(reason).Describe());
+        }
         cameraClock?.Reset();
     }
 
-    internal void ResetSourceTiming()
+    internal void ResetSourceTiming(CameraClockReason reason = CameraClockReason.SourceReset)
     {
         lock (gate)
         {
             if (cameraClock != null)
             {
-                ResetCameraClockLocked();
+                ResetCameraClockLocked(reason);
                 audioDiscontinuity = true;
             }
         }
@@ -117,17 +145,17 @@ internal sealed class RtspMediaClock
             // needs FFmpeg video, whose source PTS is not propagated.
             if (cameraClock != null)
             {
-                ResetCameraClockLocked();
+                ResetCameraClockLocked(CameraClockReason.CompatibilityEncoder);
                 audioDiscontinuity = true;
             }
         }
     }
 
-    internal void AudioDiscontinuity()
+    internal void AudioDiscontinuity(CameraClockReason reason = CameraClockReason.SourceReset)
     {
         lock (gate)
         {
-            ResetCameraClockLocked();
+            ResetCameraClockLocked(reason);
             audioDiscontinuity = true;
         }
     }

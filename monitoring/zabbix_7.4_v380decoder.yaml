@@ -1210,6 +1210,654 @@ zabbix_export:
           tags:
             - tag: component
               value: rtsp
+        - uuid: 382ff47fd6ef41e8a78ad2e61d51a325
+          name: 'V380: Camera clock mode'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_mode
+          value_type: CHAR
+          description: 'Current last-known clock mode: disabled, receipt, camera, or compatibility.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_mode'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 4da62d8aba104e44993d7c4986fcc709
+          name: 'V380: Camera clock activations'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_activations_total
+          value_type: UNSIGNED
+          description: 'Number of transitions into validated source timing.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_activations_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: fb03a2982ef44588864122cb94c2d97a
+          name: 'V380: Camera clock fallbacks'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_fallbacks_total
+          value_type: UNSIGNED
+          description: 'Number of transitions out of validated source timing, including explicit resets.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_fallbacks_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 11cef8eebb7b4cca9aa665bc412d1e57
+          name: 'V380: Camera clock validation losses'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_validation_losses_total
+          value_type: UNSIGNED
+          description: 'Automatic validation failures while source timing was active.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_validation_losses_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: aa127a88fba34a97983c6e6d2451d7f2
+          name: 'V380: Camera clock trial rejections'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_trial_rejections_total
+          value_type: UNSIGNED
+          description: 'Rejected observations while source timing was not active.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_trial_rejections_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: f5a35dcebedd4e5b97a01373658df8fc
+          name: 'V380: Camera clock active duration'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_active_seconds
+          value_type: FLOAT
+          units: 's'
+          description: 'Cumulative elapsed time in the last-known validated mode, including time until an explicit reset or detected loss.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_active_seconds'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 2c52ec8202194c7083f52ed705699d93
+          name: 'V380: Camera clock elapsed duration'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_elapsed_seconds
+          value_type: FLOAT
+          units: 's'
+          description: 'Elapsed lifetime of the opt-in RTSP clock; 0 when disabled. Includes startup, reconnects and compatibility mode.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_elapsed_seconds'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 1011977eeabc45a88df9b09dff67ecfa
+          name: 'V380: Camera clock active time share'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_active_percent
+          value_type: FLOAT
+          units: '%'
+          description: 'Validated mode duration as a percentage of opt-in RTSP clock lifetime. -1 = disabled.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_active_percent'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 7eeb49a2236c4fb1b5db62813e5cc6e9
+          name: 'V380: Camera clock last fallback'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_last_loss
+          value_type: CHAR
+          description: 'Last active-mode loss or explicit reset reason; includes relative measured and limit values when available. none = no fallback.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_last_loss'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 9a153b9903144bce9ec40d572dba5b01
+          name: 'V380: Camera clock last rejection'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_last_rejection
+          value_type: CHAR
+          description: 'Last rejected active or trial observation; includes relative measured and limit values when available. none = no rejection.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_last_rejection'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 7e74dcb798144ccdb37f6ff57c0c19f2
+          name: 'V380: Camera clock rejected: Missing or unsupported source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_missing_timestamp_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Missing or unsupported source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_missing_timestamp_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 2ab9e4a52e0c49cfb7fc71eecdac5fc7
+          name: 'V380: Camera clock active loss: Missing or unsupported source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_missing_timestamp_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Missing or unsupported source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_missing_timestamp_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: e8426a6863e44dd490d59b0af3785100
+          name: 'V380: Camera clock rejected: Zero source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_zero_timestamp_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Zero source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_zero_timestamp_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 3c479b51caea41a592fda212c05e2d48
+          name: 'V380: Camera clock active loss: Zero source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_zero_timestamp_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Zero source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_zero_timestamp_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: d0155b01def54509baca54901ade33be
+          name: 'V380: Camera clock rejected: Relative source counter outside supported range'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_relative_range_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Relative source counter outside supported range.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_relative_range_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 11b4e125e9fb4df8a54ea7acd6f888d9
+          name: 'V380: Camera clock active loss: Relative source counter outside supported range'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_relative_range_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Relative source counter outside supported range.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_relative_range_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 74c3c3d38604432fb18cc241a6ea02af
+          name: 'V380: Camera clock rejected: Repeated or backwards source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_non_increasing_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Repeated or backwards source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_non_increasing_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: af19deb0bd444d81bd91cf20cba3048c
+          name: 'V380: Camera clock active loss: Repeated or backwards source timestamp'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_non_increasing_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Repeated or backwards source timestamp.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_non_increasing_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: beab066df84943ed9d584773db69ac39
+          name: 'V380: Camera clock rejected: Excessive source timestamp gap'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_source_gap_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Excessive source timestamp gap.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_source_gap_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 8799a7262a544c03b10f5aa180217525
+          name: 'V380: Camera clock active loss: Excessive source timestamp gap'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_source_gap_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Excessive source timestamp gap.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_source_gap_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: ae71a2772ed749b2913d270c4efd0d7e
+          name: 'V380: Camera clock rejected: Receipt time moved backwards'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_receipt_backwards_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Receipt time moved backwards.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_receipt_backwards_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 2b79d8bf273a4e12837573151c0c7695
+          name: 'V380: Camera clock active loss: Receipt time moved backwards'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_receipt_backwards_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Receipt time moved backwards.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_receipt_backwards_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: cb6d58bc4ec54f93a8ab21bf191b6405
+          name: 'V380: Camera clock rejected: Excessive receipt time gap'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_receipt_gap_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Excessive receipt time gap.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_receipt_gap_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 710b5fa56cf14bc582c61d2fa791eef3
+          name: 'V380: Camera clock active loss: Excessive receipt time gap'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_receipt_gap_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Excessive receipt time gap.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_receipt_gap_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: f7e86b16b0944490910af0d22258913f
+          name: 'V380: Camera clock rejected: Other media track is stale'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_other_track_stale_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Other media track is stale.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_other_track_stale_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 8967542a2b7f4b66b9bd66900e9a9a9f
+          name: 'V380: Camera clock active loss: Other media track is stale'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_other_track_stale_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Other media track is stale.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_other_track_stale_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: c18e61e1f2bd4b34b7c8f5ccaffddf94
+          name: 'V380: Camera clock rejected: Excessive cross-track offset difference'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_cross_track_skew_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Excessive cross-track offset difference.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_cross_track_skew_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 299d06c6dbc34b2ab0ac293e3c6a933f
+          name: 'V380: Camera clock active loss: Excessive cross-track offset difference'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_cross_track_skew_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Excessive cross-track offset difference.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_cross_track_skew_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: ab4783d1369f4946aa4a2e38296583ee
+          name: 'V380: Camera clock rejected: Audio sample duration exceeds source progression'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_audio_cadence_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Audio sample duration exceeds source progression.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_audio_cadence_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: e44fcef937e5435cac392b80f665650b
+          name: 'V380: Camera clock active loss: Audio sample duration exceeds source progression'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_audio_cadence_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Audio sample duration exceeds source progression.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_audio_cadence_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 82dc729f3ba34a4faeb2a7ba18d212d8
+          name: 'V380: Camera clock rejected: Trial exceeded observation window'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_observation_timeout_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Trial exceeded observation window.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_observation_timeout_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: af2d16c4728347b2af947cf1a2b78e64
+          name: 'V380: Camera clock active loss: Trial exceeded observation window'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_observation_timeout_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Trial exceeded observation window.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_observation_timeout_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 5333547e46f34508bcb2b6b1102a1dfd
+          name: 'V380: Camera clock rejected: Mapped elapsed time is negative'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_mapped_negative_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Mapped elapsed time is negative.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_mapped_negative_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: e9e1f9a269a147fcb51d07762fed306e
+          name: 'V380: Camera clock active loss: Mapped elapsed time is negative'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_mapped_negative_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Mapped elapsed time is negative.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_mapped_negative_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 797d4d7bb4ab49bda6dd224518a9aad2
+          name: 'V380: Camera clock rejected: Mapped time exceeds allowed lead'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_mapped_ahead_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Mapped time exceeds allowed lead.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_mapped_ahead_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 16d466e6ccd444d8854ed7434947f83f
+          name: 'V380: Camera clock active loss: Mapped time exceeds allowed lead'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_mapped_ahead_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Mapped time exceeds allowed lead.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_mapped_ahead_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: d8cf2e12cb734a82808d644aa7b0483d
+          name: 'V380: Camera clock rejected: Mapped time exceeds allowed lag'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_rejected_mapped_behind_total
+          value_type: UNSIGNED
+          description: 'Rejected observations in either active mode or trial: Mapped time exceeds allowed lag.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_rejected_mapped_behind_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 0d489af1be324dcbbfdb1121ac377785
+          name: 'V380: Camera clock active loss: Mapped time exceeds allowed lag'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_loss_mapped_behind_total
+          value_type: UNSIGNED
+          description: 'Validation failures that ended active mode: Mapped time exceeds allowed lag.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_loss_mapped_behind_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 105375d628e44860b48bf530faef5510
+          name: 'V380: Camera clock reset: Generic source clock reset'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_reset_source_total
+          value_type: UNSIGNED
+          description: 'Explicit resets while validated mode was active: Generic source clock reset.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_reset_source_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 20f85af664394e6b8cdfe43c44588304
+          name: 'V380: Camera clock reset: Source stream disconnected'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_reset_stream_disconnect_total
+          value_type: UNSIGNED
+          description: 'Explicit resets while validated mode was active: Source stream disconnected.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_reset_stream_disconnect_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: ff5e653c68fa4d2c83ed08ce4d42d9bc
+          name: 'V380: Camera clock reset: Source quality changed'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_reset_quality_change_total
+          value_type: UNSIGNED
+          description: 'Explicit resets while validated mode was active: Source quality changed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_reset_quality_change_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: 68e6208be21749408f5db85ace3660f5
+          name: 'V380: Camera clock reset: Video codec or parameter sets changed'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_reset_video_format_change_total
+          value_type: UNSIGNED
+          description: 'Explicit resets while validated mode was active: Video codec or parameter sets changed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_reset_video_format_change_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
+        - uuid: bd0e36274efd4f97b328da8f1e6bfc46
+          name: 'V380: Camera clock reset: Compatibility video encoder started'
+          type: DEPENDENT
+          key: v380.rtsp_camera_clock_reset_compatibility_encoder_total
+          value_type: UNSIGNED
+          description: 'Explicit resets while validated mode was active: Compatibility video encoder started.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.rtsp_camera_clock_reset_compatibility_encoder_total'
+          master_item:
+            key: v380.metrics.raw
+          tags:
+            - tag: component
+              value: rtsp-clock
       macros:
         - macro: '{$V380.SCHEME}'
           value: 'http'

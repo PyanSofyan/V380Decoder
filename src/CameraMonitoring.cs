@@ -225,6 +225,7 @@ internal sealed class CameraMonitoring
         // Do not hold the camera lock while collecting independent RTSP state.
         var clients = rtsp?.GetSubscriberMetrics() ?? default;
         var feedback = rtsp?.GetFeedbackMetrics() ?? RtcpFeedbackMetrics.Empty;
+        var timing = rtsp?.MediaClock.GetCameraClockMetrics() ?? RtspCameraClockMetrics.Disabled;
         lock (gate)
         {
             long nowMs = NowMs, nowSecond = nowMs / 1000;
@@ -325,7 +326,50 @@ internal sealed class CameraMonitoring
                 rtcp_reporting_tracks = feedback.Tracks,
                 rtcp_max_loss_percent = feedback.LossPercent,
                 rtcp_max_jitter_ms = feedback.JitterMs,
-                rtcp_max_rtt_ms = feedback.RttMs
+                rtcp_max_rtt_ms = feedback.RttMs,
+                rtsp_camera_clock_mode = timing.Mode,
+                rtsp_camera_clock_activations_total = timing.Activations,
+                rtsp_camera_clock_fallbacks_total = timing.Fallbacks,
+                rtsp_camera_clock_validation_losses_total = timing.ValidationLosses,
+                rtsp_camera_clock_trial_rejections_total = timing.TrialRejections,
+                rtsp_camera_clock_active_seconds = timing.ActiveSeconds,
+                rtsp_camera_clock_elapsed_seconds = timing.ElapsedSeconds,
+                rtsp_camera_clock_active_percent = timing.ActivePercent,
+                rtsp_camera_clock_last_loss = timing.LastLoss,
+                rtsp_camera_clock_last_rejection = timing.LastRejection,
+                rtsp_camera_clock_rejected_missing_timestamp_total = timing.Count(CameraClockReason.MissingTimestamp),
+                rtsp_camera_clock_rejected_zero_timestamp_total = timing.Count(CameraClockReason.ZeroTimestamp),
+                rtsp_camera_clock_rejected_relative_range_total = timing.Count(CameraClockReason.RelativeRange),
+                rtsp_camera_clock_rejected_non_increasing_total = timing.Count(CameraClockReason.NonIncreasing),
+                rtsp_camera_clock_rejected_source_gap_total = timing.Count(CameraClockReason.SourceGap),
+                rtsp_camera_clock_rejected_receipt_backwards_total = timing.Count(CameraClockReason.ReceiptBackwards),
+                rtsp_camera_clock_rejected_receipt_gap_total = timing.Count(CameraClockReason.ReceiptGap),
+                rtsp_camera_clock_rejected_other_track_stale_total = timing.Count(CameraClockReason.OtherTrackStale),
+                rtsp_camera_clock_rejected_cross_track_skew_total = timing.Count(CameraClockReason.CrossTrackSkew),
+                rtsp_camera_clock_rejected_audio_cadence_total = timing.Count(CameraClockReason.AudioCadence),
+                rtsp_camera_clock_rejected_observation_timeout_total = timing.Count(CameraClockReason.ObservationTimeout),
+                rtsp_camera_clock_rejected_mapped_negative_total = timing.Count(CameraClockReason.MappedNegative),
+                rtsp_camera_clock_rejected_mapped_ahead_total = timing.Count(CameraClockReason.MappedAhead),
+                rtsp_camera_clock_rejected_mapped_behind_total = timing.Count(CameraClockReason.MappedBehind),
+                rtsp_camera_clock_loss_missing_timestamp_total = timing.LossCount(CameraClockReason.MissingTimestamp),
+                rtsp_camera_clock_loss_zero_timestamp_total = timing.LossCount(CameraClockReason.ZeroTimestamp),
+                rtsp_camera_clock_loss_relative_range_total = timing.LossCount(CameraClockReason.RelativeRange),
+                rtsp_camera_clock_loss_non_increasing_total = timing.LossCount(CameraClockReason.NonIncreasing),
+                rtsp_camera_clock_loss_source_gap_total = timing.LossCount(CameraClockReason.SourceGap),
+                rtsp_camera_clock_loss_receipt_backwards_total = timing.LossCount(CameraClockReason.ReceiptBackwards),
+                rtsp_camera_clock_loss_receipt_gap_total = timing.LossCount(CameraClockReason.ReceiptGap),
+                rtsp_camera_clock_loss_other_track_stale_total = timing.LossCount(CameraClockReason.OtherTrackStale),
+                rtsp_camera_clock_loss_cross_track_skew_total = timing.LossCount(CameraClockReason.CrossTrackSkew),
+                rtsp_camera_clock_loss_audio_cadence_total = timing.LossCount(CameraClockReason.AudioCadence),
+                rtsp_camera_clock_loss_observation_timeout_total = timing.LossCount(CameraClockReason.ObservationTimeout),
+                rtsp_camera_clock_loss_mapped_negative_total = timing.LossCount(CameraClockReason.MappedNegative),
+                rtsp_camera_clock_loss_mapped_ahead_total = timing.LossCount(CameraClockReason.MappedAhead),
+                rtsp_camera_clock_loss_mapped_behind_total = timing.LossCount(CameraClockReason.MappedBehind),
+                rtsp_camera_clock_reset_source_total = timing.Count(CameraClockReason.SourceReset),
+                rtsp_camera_clock_reset_stream_disconnect_total = timing.Count(CameraClockReason.StreamDisconnect),
+                rtsp_camera_clock_reset_quality_change_total = timing.Count(CameraClockReason.QualityChange),
+                rtsp_camera_clock_reset_video_format_change_total = timing.Count(CameraClockReason.VideoFormatChange),
+                rtsp_camera_clock_reset_compatibility_encoder_total = timing.Count(CameraClockReason.CompatibilityEncoder)
             };
         }
     }
@@ -424,4 +468,47 @@ public sealed class CameraMetricsSnapshot
     public double rtcp_max_loss_percent { get; set; }
     public double rtcp_max_jitter_ms { get; set; }
     public double rtcp_max_rtt_ms { get; set; }
+    public string rtsp_camera_clock_mode { get; set; }
+    public long rtsp_camera_clock_activations_total { get; set; }
+    public long rtsp_camera_clock_fallbacks_total { get; set; }
+    public long rtsp_camera_clock_validation_losses_total { get; set; }
+    public long rtsp_camera_clock_trial_rejections_total { get; set; }
+    public double rtsp_camera_clock_active_seconds { get; set; }
+    public double rtsp_camera_clock_elapsed_seconds { get; set; }
+    public double rtsp_camera_clock_active_percent { get; set; }
+    public string rtsp_camera_clock_last_loss { get; set; }
+    public string rtsp_camera_clock_last_rejection { get; set; }
+    public long rtsp_camera_clock_rejected_missing_timestamp_total { get; set; }
+    public long rtsp_camera_clock_rejected_zero_timestamp_total { get; set; }
+    public long rtsp_camera_clock_rejected_relative_range_total { get; set; }
+    public long rtsp_camera_clock_rejected_non_increasing_total { get; set; }
+    public long rtsp_camera_clock_rejected_source_gap_total { get; set; }
+    public long rtsp_camera_clock_rejected_receipt_backwards_total { get; set; }
+    public long rtsp_camera_clock_rejected_receipt_gap_total { get; set; }
+    public long rtsp_camera_clock_rejected_other_track_stale_total { get; set; }
+    public long rtsp_camera_clock_rejected_cross_track_skew_total { get; set; }
+    public long rtsp_camera_clock_rejected_audio_cadence_total { get; set; }
+    public long rtsp_camera_clock_rejected_observation_timeout_total { get; set; }
+    public long rtsp_camera_clock_rejected_mapped_negative_total { get; set; }
+    public long rtsp_camera_clock_rejected_mapped_ahead_total { get; set; }
+    public long rtsp_camera_clock_rejected_mapped_behind_total { get; set; }
+    public long rtsp_camera_clock_loss_missing_timestamp_total { get; set; }
+    public long rtsp_camera_clock_loss_zero_timestamp_total { get; set; }
+    public long rtsp_camera_clock_loss_relative_range_total { get; set; }
+    public long rtsp_camera_clock_loss_non_increasing_total { get; set; }
+    public long rtsp_camera_clock_loss_source_gap_total { get; set; }
+    public long rtsp_camera_clock_loss_receipt_backwards_total { get; set; }
+    public long rtsp_camera_clock_loss_receipt_gap_total { get; set; }
+    public long rtsp_camera_clock_loss_other_track_stale_total { get; set; }
+    public long rtsp_camera_clock_loss_cross_track_skew_total { get; set; }
+    public long rtsp_camera_clock_loss_audio_cadence_total { get; set; }
+    public long rtsp_camera_clock_loss_observation_timeout_total { get; set; }
+    public long rtsp_camera_clock_loss_mapped_negative_total { get; set; }
+    public long rtsp_camera_clock_loss_mapped_ahead_total { get; set; }
+    public long rtsp_camera_clock_loss_mapped_behind_total { get; set; }
+    public long rtsp_camera_clock_reset_source_total { get; set; }
+    public long rtsp_camera_clock_reset_stream_disconnect_total { get; set; }
+    public long rtsp_camera_clock_reset_quality_change_total { get; set; }
+    public long rtsp_camera_clock_reset_video_format_change_total { get; set; }
+    public long rtsp_camera_clock_reset_compatibility_encoder_total { get; set; }
 }

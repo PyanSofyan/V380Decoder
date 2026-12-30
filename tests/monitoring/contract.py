@@ -31,5 +31,19 @@ def fixture_values():
                   audio_frame_age_seconds=-1, video_decrypt_score=-7,
                   rtcp_reporting_tracks=2, rtcp_max_loss_percent=3.125,
                   rtcp_max_jitter_ms=12.5, rtcp_max_rtt_ms=-1,
+                  rtsp_camera_clock_mode="camera", rtsp_camera_clock_activations_total=4,
+                  rtsp_camera_clock_fallbacks_total=3, rtsp_camera_clock_validation_losses_total=2,
+                  rtsp_camera_clock_trial_rejections_total=5, rtsp_camera_clock_active_seconds=70.5,
+                  rtsp_camera_clock_elapsed_seconds=100, rtsp_camera_clock_active_percent=70.5,
+                  rtsp_camera_clock_last_loss="reason=MappedAhead track=video observed_ms=112 limit_ms=100",
+                  rtsp_camera_clock_last_rejection="reason=AudioCadence track=audio observed_ms=240 limit_ms=200",
                   reconnect_attempts_total=10, connection_state="streaming")
+    for name in types:
+        if name.startswith(("rtsp_camera_clock_rejected_", "rtsp_camera_clock_loss_", "rtsp_camera_clock_reset_")):
+            values[name] = 0
+    values.update(rtsp_camera_clock_rejected_mapped_ahead_total=2,
+                  rtsp_camera_clock_loss_mapped_ahead_total=1,
+                  rtsp_camera_clock_rejected_audio_cadence_total=5,
+                  rtsp_camera_clock_loss_audio_cadence_total=1,
+                  rtsp_camera_clock_reset_quality_change_total=1)
     return values

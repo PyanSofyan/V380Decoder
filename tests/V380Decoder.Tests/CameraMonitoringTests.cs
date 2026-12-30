@@ -22,6 +22,10 @@ public class CameraMonitoringTests
         Assert.Equal(-1, before.rtcp_max_loss_percent);
         Assert.Equal(-1, before.rtcp_max_jitter_ms);
         Assert.Equal(-1, before.rtcp_max_rtt_ms);
+        Assert.Equal("disabled", before.rtsp_camera_clock_mode);
+        Assert.Equal(-1d, before.rtsp_camera_clock_active_percent);
+        Assert.Equal("none", before.rtsp_camera_clock_last_loss);
+        Assert.Equal(0, before.rtsp_camera_clock_fallbacks_total);
 
         metrics.BeginConnection();
         metrics.Authenticated(32);

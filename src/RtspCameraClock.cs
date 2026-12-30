@@ -32,6 +32,7 @@ internal sealed class RtspCameraClock
     private ulong origin;
     private long offset;
     internal bool Active { get; private set; }
+    internal CameraClockDiagnostic LastRejection { get; private set; }
 
     internal void Reset()
     {
@@ -39,15 +40,19 @@ internal sealed class RtspCameraClock
         origin = 0;
         offset = 0;
         Active = false;
+        LastRejection = default;
     }
 
     internal long Map(bool isVideo, ulong? sourceMs, long receipt, uint audioSamples = 0)
     {
         // Missing/unsupported timestamps invalidate both tracks. Never use
         // a clock that is confirmed by only one track for A/V synchronization.
+        LastRejection = default;
         if (sourceMs is null or 0)
         {
             Reset();
+            LastRejection = new(sourceMs.HasValue ? CameraClockReason.ZeroTimestamp :
+                CameraClockReason.MissingTimestamp, isVideo);
             return receipt;
         }
 
@@ -55,19 +60,41 @@ internal sealed class RtspCameraClock
         if (origin == 0) origin = raw;
         ulong magnitude = raw >= origin ? raw - origin : origin - raw;
         if (magnitude > MaxRelativeMs)
-            return Restart(isVideo, raw, receipt);
+            return Restart(isVideo, raw, receipt,
+                new(CameraClockReason.RelativeRange, isVideo, magnitude, MaxRelativeMs));
 
         long source = (long)magnitude * Ms;
         if (raw < origin) source = -source;
         ref Track current = ref (isVideo ? ref video : ref audio);
         ref Track other = ref (isVideo ? ref audio : ref video);
-        if (current.Count != 0 &&
-            (source <= current.LastSource || source - current.LastSource > MaxTrackGap ||
-             receipt < current.LastReceipt || receipt - current.LastReceipt > MaxTrackGap))
-            return Restart(isVideo, raw, receipt);
-        if (other.Count != 0 && (receipt - other.LastReceipt > MaxTrackGap ||
-            Math.Abs(receipt - source - other.Offset) > MaxBehind))
-            return Restart(isVideo, raw, receipt);
+        if (current.Count != 0)
+        {
+            long delta = source - current.LastSource;
+            if (delta <= 0)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.NonIncreasing, isVideo, delta, 0));
+            if (delta > MaxTrackGap)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.SourceGap, isVideo, delta, MaxTrackGap));
+            long arrival = receipt - current.LastReceipt;
+            if (arrival < 0)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.ReceiptBackwards, isVideo, arrival, 0));
+            if (arrival > MaxTrackGap)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.ReceiptGap, isVideo, arrival, MaxTrackGap));
+        }
+        if (other.Count != 0)
+        {
+            long stale = receipt - other.LastReceipt;
+            if (stale > MaxTrackGap)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.OtherTrackStale, isVideo, stale, MaxTrackGap));
+            long skew = Math.Abs(receipt - source - other.Offset);
+            if (skew > MaxBehind)
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.CrossTrackSkew, isVideo, skew, MaxBehind));
+        }
 
         // The IMA block length is already validated by the decoder.
         // Reject a clock whose elapsed time cannot account for the decoded
@@ -77,7 +104,8 @@ internal sealed class RtspCameraClock
             long duration = (long)audioSamples * TimeSpan.TicksPerSecond / RtspMediaClock.AudioRate;
             current.AudioLead = Math.Max(0, current.AudioLead + duration - (source - current.LastSource));
             if (current.AudioLead > MaxRateError)
-                return Restart(isVideo, raw, receipt);
+                return Restart(isVideo, raw, receipt,
+                    CameraClockDiagnostic.Relative(CameraClockReason.AudioCadence, isVideo, current.AudioLead, MaxRateError));
         }
 
         if (current.Count == 0)
@@ -104,22 +132,31 @@ internal sealed class RtspCameraClock
             {
                 // A stream with wrong units or a different A/V epoch cannot
                 // accumulate unlimited evidence; start a fresh trial.
-                if (receipt - current.FirstReceipt > MaxObservation ||
-                    source - current.FirstSource > MaxObservation)
-                    return Restart(isVideo, raw, receipt);
+                long observation = Math.Max(receipt - current.FirstReceipt, source - current.FirstSource);
+                if (observation > MaxObservation)
+                    return Restart(isVideo, raw, receipt,
+                        CameraClockDiagnostic.Relative(CameraClockReason.ObservationTimeout, isVideo, observation, MaxObservation));
                 return receipt;
             }
         }
 
         long mapped = source + offset;
-        if (mapped < 0 || mapped - receipt > MaxAhead || receipt - mapped > MaxBehind)
-            return Restart(isVideo, raw, receipt);
+        if (mapped < 0)
+            return Restart(isVideo, raw, receipt,
+                CameraClockDiagnostic.Relative(CameraClockReason.MappedNegative, isVideo, mapped, 0));
+        if (mapped - receipt > MaxAhead)
+            return Restart(isVideo, raw, receipt,
+                CameraClockDiagnostic.Relative(CameraClockReason.MappedAhead, isVideo, mapped - receipt, MaxAhead));
+        if (receipt - mapped > MaxBehind)
+            return Restart(isVideo, raw, receipt,
+                CameraClockDiagnostic.Relative(CameraClockReason.MappedBehind, isVideo, receipt - mapped, MaxBehind));
         return mapped;
     }
 
-    private long Restart(bool isVideo, ulong raw, long receipt)
+    private long Restart(bool isVideo, ulong raw, long receipt, CameraClockDiagnostic diagnostic)
     {
         Reset();
+        LastRejection = diagnostic;
         origin = raw;
         ref Track current = ref (isVideo ? ref video : ref audio);
         current.Count = 1;
