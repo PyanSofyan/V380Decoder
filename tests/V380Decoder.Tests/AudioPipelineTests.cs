@@ -266,6 +266,60 @@ public class AudioPipelineTests
         finally { client.ResetAudioDecoder(); server.Dispose(); }
     }
 
+    [Fact]
+    public async Task MjpegSourceSharesConvertedImaAudioAcrossAllRtspVideoRoutes()
+    {
+        using var client = Client(OutputMode.Rtsp, AudioOutputFormat.Pcma);
+        var server = new RtspServer(0, false, "", "", RtspAudioCodec.Pcma);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = deadline.Token;
+        byte[] jpeg = RtpJpegTests.Fixture();
+        byte[] jpegFrame = new byte[16 + jpeg.Length];
+        jpegFrame[4] = 9;
+        jpegFrame[6] = 12;
+        jpeg.CopyTo(jpegFrame, 16);
+        client.HandleVideoFrame(9, jpegFrame, false, OutputMode.Rtsp, server, null);
+        Assert.Equal(VideoCodec.Mjpeg, client.StreamInfo.Codec);
+        Assert.Contains("JPEG/90000", server.BuildSdp());
+        server.Start();
+
+        try
+        {
+            using var auto = new TcpClient();
+            using var native = new TcpClient();
+            using var compatibility = new TcpClient();
+            var routes = new[] { (auto, "/live"), (native, "/live/mjpeg"), (compatibility, "/live/h264") };
+            foreach (var (viewer, route) in routes)
+            {
+                await viewer.ConnectAsync(IPAddress.Loopback, server.BoundPort, ct);
+                var stream = viewer.GetStream();
+                await Request(stream, $"SETUP rtsp://localhost{route}/trackID=1 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n", ct);
+                await Request(stream, $"PLAY rtsp://localhost{route} RTSP/1.0\r\nCSeq: 2\r\n\r\n", ct);
+                await Request(stream, $"OPTIONS rtsp://localhost{route} RTSP/1.0\r\nCSeq: 3\r\n\r\n", ct);
+            }
+
+            byte[] block = AudioPayloadDecoderTests.Blocks[..256];
+            byte[] frame = AudioPayloadDecoderTests.Frame(16, false, new byte[16], 1, block);
+            client.HandleAudioFrame(0x16, frame, false, OutputMode.Rtsp, server, null);
+            client.HandleAudioFrame(0x16, AudioPayloadDecoderTests.WithId(frame, 2), false, OutputMode.Rtsp, server, null);
+            byte[] expected = ImaAdpcm.DecodeToAlaw(block);
+            foreach (var (viewer, _) in routes)
+            {
+                var actual = new List<byte>();
+                while (actual.Count < expected.Length)
+                {
+                    var (channel, rtp) = await ReadRtp(viewer.GetStream(), ct);
+                    Assert.Equal(2, channel);
+                    Assert.Equal(8, rtp[1] & 127);
+                    actual.AddRange(rtp[12..]);
+                }
+                Assert.Equal(expected, actual.ToArray());
+            }
+            Assert.False(server.CompatibilityEncoderActive); // only audio was requested
+        }
+        finally { server.Dispose(); }
+    }
+
     private static V380Client Client(OutputMode mode, AudioOutputFormat format, RtspAudioCodec codec = RtspAudioCodec.Pcma) =>
         new("127.0.0.1", 8800, 1, "test", "test", SourceStream.Lan, mode, false, format, codec);
 

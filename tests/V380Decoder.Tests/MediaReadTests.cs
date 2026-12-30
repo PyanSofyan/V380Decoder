@@ -169,6 +169,7 @@ public class MediaReadTests
         Assert.True(await login.WaitAsync(ct));
         Assert.True(client.StartStream());
         Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 256, ct)));
+        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(media, 16, ct)));
     }
 
     private static byte[] LoginResponse()

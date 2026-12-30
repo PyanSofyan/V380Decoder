@@ -40,6 +40,9 @@ public class CameraLoginLifecycleTests
         Assert.True(client.StartStream());
         Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(
             await ReadBytes(media, 256, startDeadline.Token)));
+        var mediaStart = await ReadBytes(media, 16, startDeadline.Token);
+        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(mediaStart));
+        Assert.Equal(0x1001u, BinaryPrimitives.ReadUInt32LittleEndian(mediaStart.AsSpan(8)));
         Assert.True(client.StartStream()); // idempotent; do not send a second START
         Assert.True(client.PtzRight());
         Assert.Equal(V380Commands.PTZ_RIGHT,
@@ -103,6 +106,7 @@ public class CameraLoginLifecycleTests
         Assert.True(await firstLogin.WaitAsync(ct));
         Assert.True(client.StartStream());
         Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(firstMedia, 256, ct)));
+        Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(await ReadBytes(firstMedia, 16, ct)));
 
         var secondLogin = Task.Run(() => client.StreamLogin(ct));
         using var second = await listener.AcceptTcpClientAsync(ct);

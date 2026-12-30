@@ -228,6 +228,9 @@ public class NativeSubstreamTests
             BinaryPrimitives.WriteUInt16LittleEndian(reply.AsSpan(8), 20);
             await media.GetStream().WriteAsync(reply, ct);
             Assert.Equal(303u, BinaryPrimitives.ReadUInt32LittleEndian(await Read(media, 256, ct)));
+            var start = await Read(media, 16, ct);
+            Assert.Equal(0x2101u, BinaryPrimitives.ReadUInt32LittleEndian(start));
+            Assert.Equal(0x1001u, BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8)));
             return media;
         }
         catch { media.Dispose(); throw; }
