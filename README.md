@@ -950,3 +950,14 @@ unpublished tag. If a release or draft already exists, review it manually;
 CI deliberately does not overwrite or resume it. Use a new version for a new
 commit. Repository tag/release protection is recommended to prevent changes
 by other writers outside this workflow.
+
+## License
+
+V380Decoder's own source code is licensed under the [MIT License](LICENSE),
+retaining the original copyright notice of
+[prsyahmi/v380](https://github.com/prsyahmi/v380).
+
+The bundled FFmpeg executable (built with libx264) remains under
+GPL-2.0-or-later and is distributed separately from V380Decoder; see the
+FFmpeg license notices and corresponding source included with each release
+archive and in the Docker image.
